@@ -152,6 +152,10 @@ pub struct SerializableFieldChange {
     pub current: Option<serde_json::Value>,
     /// New value (None for removed fields).
     pub desired: Option<serde_json::Value>,
+    /// Per-field apply result: "applied", "failed", or "skipped".
+    /// None for Observed entries (external changes).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
 }
 
 /// Serializable representation of a StateSet snapshot.
@@ -239,12 +243,14 @@ In `crates/netfyr-cli/src/apply.rs`, in `run_apply()`, after the apply step and 
 
 match Journal::open_default() {
     Ok(mut journal) => {
+        let mut serializable_diff = SerializableDiff::from(&state_diff);
+        serializable_diff.apply_outcomes(&report);
         let entry = JournalEntry {
             seq: 0, // assigned by journal.append()
             timestamp: Utc::now(),
             trigger: Trigger::PolicyApply { source: paths_display },
             active_policies: summarize_policies(&policy_set),
-            diff: SerializableDiff::from(&state_diff),
+            diff: serializable_diff,
             state_after: SerializableStateSet::from(&reconciliation.effective_state),
             outcome: ApplyOutcome::Applied {
                 succeeded: report.succeeded.len() as u32,
@@ -261,6 +267,8 @@ match Journal::open_default() {
     }
 }
 ```
+
+The `apply_outcomes` method maps the apply report's per-field results back onto the diff's `SerializableFieldChange` entries, setting each field's `outcome` to `"applied"`, `"failed"`, or `"skipped"`. Fields not present in the report default to `"skipped"`.
 
 Journal write failure is a warning, not an error. The apply already succeeded.
 
@@ -402,10 +410,24 @@ Feature: Serializable conversions
     Given a StateDiff with Add, Modify, and Remove operations
     When converted to SerializableDiff
     Then all operations are present with correct kind, entity, and field changes
+    And each field change has outcome set to None
 
   Scenario: StateSet converts to SerializableStateSet
     Given a StateSet with 3 ethernet entities
     When converted to SerializableStateSet
     Then all 3 entities are present with correct type, name, and fields
     And provenance information is not included (only field values)
+
+  Scenario: apply_outcomes maps per-field results onto diff
+    Given a SerializableDiff with 3 field changes on entity eth0
+    And an apply report where mtu succeeded, addresses failed, and routes was skipped
+    When apply_outcomes is called with the report
+    Then the mtu field change has outcome "applied"
+    And the addresses field change has outcome "failed"
+    And the routes field change has outcome "skipped"
+
+  Scenario: External change entries have no per-field outcomes
+    Given a journal entry with trigger ExternalChange
+    When the entry is serialized
+    Then all field changes have outcome set to None
 ```

@@ -153,7 +153,7 @@ impl Reconciler {
 
 The reconciliation flow inside `reconcile_and_apply`:
 1. Collect static policy states via `produce_all_static()`.
-2. Collect factory-produced states from `factory_manager.produced_states()`. Note: DHCPv4 factories that haven't acquired a lease yet still produce a pending state with `operstate: up` (see SPEC-401).
+2. Collect factory-produced states from `factory_manager.produced_states()`. Note: DHCPv4 factories that haven't acquired a lease yet still produce a pending state with `enabled: true` (see SPEC-401).
 3. Merge all into `Vec<PolicyInput>`.
 4. Run reconciliation engine (SPEC-201) to get effective state.
 5. **Compute managed entities**: build a `HashSet<EntityKey>` from the selectors of all policies in the policy store. This includes entities targeted by DHCP policies even if no lease exists yet.
@@ -202,6 +202,26 @@ async fn serve_varlink(
                             &temp_store, &factory_manager
                         ).await?;
                         request.reply(diff)?;
+                    }
+                    VarlinkRequest::GetStatus => {
+                        let status = build_daemon_status(
+                            &policy_store, &factory_manager, start_time
+                        );
+                        request.reply(status)?;
+                    }
+                    VarlinkRequest::GetHistory(filters) => {
+                        let entries = journal.query(filters).await?;
+                        request.reply(entries)?;
+                    }
+                    VarlinkRequest::GetJournalEntry(seq) => {
+                        let entry = journal.get(seq).await?;
+                        request.reply(entry)?;
+                    }
+                    VarlinkRequest::Revert { target_seq, dry_run } => {
+                        let result = reconciler.revert(
+                            target_seq, dry_run, &journal
+                        ).await?;
+                        request.reply(result)?;
                     }
                     VarlinkRequest::GetShowInfo => {
                         let info = build_show_info(

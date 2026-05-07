@@ -22,8 +22,8 @@ Optional: `## Verification`, `## User interaction`, `## Integration test infrast
 | 1xx | Backend (rtnetlink, DHCP) | 101-backend-trait, 102-query, 103-apply |
 | 2xx | Reconciliation (merge, conflicts, diff) | 201-203 |
 | 3xx | CLI and user features (apply, query, history, revert, journal) | 301-354 |
-| 4xx | Daemon, factories, varlink, policy store | 401-405 |
-| 5xx | Packaging and documentation | 501-503 |
+| 4xx | Daemon, factories, varlink, policy store, socket auth | 401-406 |
+| 5xx | Packaging and documentation | 501-505 |
 | 6xx | End-to-end integration tests | 600 |
 
 Dependencies only point backward (lower numbers). No forward references.
@@ -46,8 +46,10 @@ Dependencies only point backward (lower numbers). No forward references.
 | netfyr-reconcile | 201-203 | Merge, conflict detection, diff generation |
 | netfyr-journal | 351 | Journal infrastructure |
 | netfyr-cli | 301, 302, 352, 354, 355, 356 | CLI subcommands (apply, query, history, revert, diagnose, show) |
-| netfyr-daemon | 353, 401-405 | Daemon, DHCPv4 factory, policy store, varlink |
+| netfyr-daemon | 353, 401-406 | Daemon, DHCPv4 factory, policy store, varlink, socket auth |
 | netfyr-varlink | 404 | Varlink protocol definitions |
+| netfyr-test-utils | 600 | Network namespace and dnsmasq test helpers |
+| xtask | 501 | Build-time tasks: man page generation |
 
 ## Read-only fields
 

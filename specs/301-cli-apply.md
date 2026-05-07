@@ -1,7 +1,7 @@
 # SPEC-301: CLI Apply Command
 
 ## What
-Implement the `netfyr apply <path>...` CLI command. This command loads policy definitions from YAML files or directories, and either applies them directly (daemon-free mode) or submits them to the daemon (daemon mode). It supports a `--dry-run` flag to preview changes without applying.
+Implement the `netfyr apply [path]...` CLI command. This command loads policy definitions from YAML files or directories, and either applies them directly (daemon-free mode) or submits them to the daemon (daemon mode). It supports a `--dry-run` flag to preview changes without applying. When invoked without path arguments, it defaults to `/etc/netfyr/policies/` (overridable via the `NETFYR_APPLY_DEFAULT_DIR` environment variable).
 
 ### Two runtime modes
 
@@ -20,6 +20,9 @@ Mode detection: the CLI reads the socket path from the `NETFYR_SOCKET_PATH` envi
 
 ### Basic usage
 ```bash
+# Apply all policies in the default directory (/etc/netfyr/policies/)
+netfyr apply
+
 # Apply a single policy file
 netfyr apply /etc/netfyr/policies/eth0.yaml
 
@@ -31,6 +34,9 @@ netfyr apply /etc/netfyr/policies/eth0.yaml /etc/netfyr/policies/dns.yaml
 
 # Preview changes without applying
 netfyr apply --dry-run /etc/netfyr/policies/
+
+# Override default policy directory
+NETFYR_APPLY_DEFAULT_DIR=/opt/netfyr/policies netfyr apply
 ```
 
 ### Output format
@@ -137,8 +143,8 @@ Colors reinforce but never replace textual indicators. Output is always unambigu
 
 #[derive(Args)]
 struct ApplyArgs {
-    /// Paths to YAML files or directories containing policies
-    #[arg(required = true)]
+    /// Paths to YAML files or directories containing policies.
+    /// Defaults to /etc/netfyr/policies/ if none given.
     paths: Vec<PathBuf>,
 
     /// Show what would change without applying
@@ -150,9 +156,20 @@ struct ApplyArgs {
 ### Apply flow (`src/apply.rs`)
 
 ```rust
+fn default_policy_dir() -> PathBuf {
+    std::env::var("NETFYR_APPLY_DEFAULT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/etc/netfyr/policies"))
+}
+
 pub async fn run_apply(args: ApplyArgs) -> Result<ExitCode> {
-    // 1. Load policies from paths
-    let policy_set = load_policies(&args.paths)?;
+    // 1. Load policies from paths (or default directory)
+    let paths = if args.paths.is_empty() {
+        vec![default_policy_dir()]
+    } else {
+        args.paths.clone()
+    };
+    let policy_set = load_policies(&paths)?;
 
     // 2. Detect mode: try connecting to daemon via Varlink
     let socket_path = std::env::var("NETFYR_SOCKET_PATH")
@@ -354,10 +371,17 @@ Feature: netfyr apply CLI command (daemon-free mode)
     Then the output shows usage help listing available subcommands (apply, query)
     And the exit code is 2
 
-  Scenario: No path arguments shows error
+  Scenario: No path arguments uses default policy directory
+    Given the directory /etc/netfyr/policies/ exists and contains valid YAML policies
     When the user runs "netfyr apply" with no arguments
-    Then clap shows a usage error requiring at least one path
-    And the exit code is 2
+    Then policies are loaded from /etc/netfyr/policies/
+    And the apply proceeds normally
+
+  Scenario: NETFYR_APPLY_DEFAULT_DIR overrides the default
+    Given NETFYR_APPLY_DEFAULT_DIR is set to "/opt/netfyr/policies"
+    And that directory contains valid YAML policies
+    When the user runs "netfyr apply" with no arguments
+    Then policies are loaded from /opt/netfyr/policies
 
   Scenario: Path does not exist shows error
     When the user runs "netfyr apply /nonexistent/path"

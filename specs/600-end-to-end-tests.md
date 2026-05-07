@@ -672,6 +672,63 @@ Verifies that interfaces not targeted by any policy are left alone:
 5. Wait for DHCP lease.
 6. Verify `veth-other0` still has mtu=1400 and address `10.99.2.1/24` — completely untouched.
 
+#### 44. DHCP renewal does not flap routes (`600-e2e-dhcp-renewal-no-route-flap.sh`)
+Verifies that DHCP lease renewal does not cause a spurious add+remove cycle on the default route:
+1. Set up DHCP topology and acquire a lease.
+2. Wait for a T1 renewal to occur.
+3. Verify the default route remains present throughout (no flap).
+
+#### 45. DHCP renewal produces no spurious diff (`600-e2e-dhcp-renewal-no-spurious-diff.sh`)
+Verifies that a DHCP renewal with identical parameters does not generate a journal entry with a diff:
+1. Set up DHCP topology and acquire a lease.
+2. Wait for renewal.
+3. Check that the renewal journal entry has an empty diff (or no new entry if nothing changed).
+
+#### 46. DHCP vs static lifetime fields (`600-e2e-dhcp-vs-static-lifetime.sh`)
+Verifies that address lifetime fields (valid_lft, preferred_lft) from DHCP leases are handled correctly alongside static policies.
+
+#### 47. DHCP journal entries per interface (`600-e2e-dhcp-journal-per-interface.sh`)
+Verifies that DHCP journal entries correctly attribute changes to the right interface when multiple DHCP policies exist.
+
+#### 48. All interfaces get changes after DHCP apply (`600-e2e-dhcp-all-interfaces-get-changes.sh`)
+Verifies that reconciliation applies changes to all managed interfaces, not just the one with a new DHCP lease.
+
+#### 49. External change detection after daemon restart (`600-e2e-external-change-after-restart.sh`)
+Verifies that external change monitoring resumes correctly after a daemon restart.
+
+#### 50. External change detection for carrier state (`600-e2e-external-change-carrier.sh`)
+Verifies that the daemon detects carrier state changes as external changes.
+
+#### 51. External change detection for enabled state (`600-e2e-external-change-enabled.sh`)
+Verifies that the daemon detects interface enable/disable changes.
+
+#### 52. External change detection for routes (`600-e2e-external-change-routes.sh`)
+Verifies external route change detection in isolation (separate from the combined scenario 26).
+
+#### 53. Self-change excluded from external changes (`600-e2e-self-change-excluded.sh`)
+Verifies that changes made by netfyr itself during reconciliation are not recorded as external changes.
+
+#### 54. History shows DHCP address in CHANGES column (`600-e2e-history-dhcp-address-in-changes.sh`)
+Verifies that `netfyr history` shows the DHCP-acquired address by value in the CHANGES column.
+
+#### 55. History DHCP renewal no double-count (`600-e2e-history-dhcp-renew-no-double-count.sh`)
+Verifies that DHCP renewals with no effective change do not produce duplicate history entries.
+
+#### 56. History shows routes in CHANGES column (`600-e2e-history-route-in-changes.sh`)
+Verifies that route changes appear correctly in the history CHANGES column.
+
+#### 57. History show route with gateway (`600-e2e-history-show-route-gateway.sh`)
+Verifies that `netfyr history --show` displays route changes with gateway information.
+
+#### 58. Query with selector in daemon mode (`600-e2e-query-selector-daemon.sh`)
+Verifies that `netfyr query -s name=...` works correctly when delegated to the daemon via Varlink.
+
+#### 59. Revert with route gateway (`600-e2e-revert-route-gateway.sh`)
+Verifies that revert correctly restores routes with gateways.
+
+#### 60. Route idempotent re-apply (`600-e2e-route-idempotent.sh`)
+Verifies that applying the same route twice is idempotent (no errors, no duplicates).
+
 ## Depends on
 - SPEC-001 (test infrastructure, helpers.sh, Makefile)
 - SPEC-006 (schema validation — needed for duplicate address rejection test)
@@ -1183,4 +1240,46 @@ Feature: End-to-end unmanaged interfaces
     And policies exist only for veth-managed0 (static) and veth-dhcp0 (DHCP)
     When policies are applied and the DHCP lease is acquired
     Then veth-other0 still has mtu=1400 and address 10.99.2.1/24
+
+Feature: End-to-end DHCP renewal stability
+  Scenario: DHCP renewal does not flap default route
+    Given a namespace with an active DHCP lease
+    When the lease is renewed with the same parameters
+    Then the default route remains present throughout (no add+remove cycle)
+
+  Scenario: DHCP renewal with identical parameters produces no spurious diff
+    Given a namespace with an active DHCP lease
+    When the lease is renewed with identical IP, gateway, and DNS
+    Then no new journal entry with a non-empty diff is created
+
+Feature: End-to-end external change edge cases
+  Scenario: External change monitoring resumes after daemon restart
+    Given a daemon was running, applied a policy, was restarted
+    When an external change is made after the restart
+    Then the daemon detects and journals the change
+
+  Scenario: Self-changes are excluded from external change detection
+    Given the daemon is running and a policy is applied
+    When netfyr itself changes the interface during reconciliation
+    Then no external_change journal entry is recorded for that change
+
+Feature: End-to-end route handling
+  Scenario: Route re-apply is idempotent
+    Given a namespace with a policy that includes routes
+    And the policy has been applied once
+    When the same policy is applied again
+    Then no errors occur and routes are not duplicated
+
+  Scenario: Revert restores routes with gateways
+    Given a policy with routes including a gateway was applied at seq=1
+    And a different policy was applied at seq=2
+    When "netfyr revert 1" is run
+    Then the original routes with gateways are restored
+
+Feature: End-to-end query in daemon mode
+  Scenario: Query with selector delegates to daemon
+    Given the daemon is running with policies applied
+    When "netfyr query -s name=veth-test0" is run
+    Then the query is routed through Varlink to the daemon
+    And the result matches the actual interface state
 ```

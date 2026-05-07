@@ -25,6 +25,14 @@ method Query(selector: ?Selector) -> (entities: []State)
 
 method DryRun(policies: []Policy) -> (diff: StateDiff)
 
+method GetStatus() -> (status: DaemonStatus)
+
+method GetHistory(count: ?int, since: ?string, trigger: ?string, selector_name: ?string) -> (entries: []object)
+
+method GetJournalEntry(seq: int) -> (entry: ?object)
+
+method Revert(target_seq: int, dry_run: bool) -> (report: ApplyReport, entry_timestamp: string)
+
 method GetShowInfo() -> (info: ShowInfo)
 
 type Policy (
@@ -98,6 +106,20 @@ type FieldChange (
     desired: ?object
 )
 
+type DaemonStatus (
+    uptime_seconds: int,
+    active_policies: int,
+    running_factories: []FactoryStatus
+)
+
+type FactoryStatus (
+    policy_id: string,
+    factory_type: string,
+    interface_name: string,
+    state: string,
+    lease_ip: ?string
+)
+
 type ShowInfo (
     daemon: DaemonInfo,
     interfaces: []InterfaceInfo
@@ -129,6 +151,8 @@ type DhcpInfo (
 error InvalidPolicy (reason: string)
 error BackendError (reason: string)
 error InternalError (reason: string)
+error EntryNotFound (reason: string)
+error PermissionDenied (reason: string)
 ```
 
 ### Client (`src/client.rs`)
@@ -158,6 +182,25 @@ impl VarlinkClient {
 
     /// Dry-run: compute what would change if these policies were submitted.
     pub async fn dry_run(&self, policies: Vec<Policy>) -> Result<StateDiff>;
+
+    /// Get daemon status (uptime, active policies, running factories).
+    pub async fn get_status(&self) -> Result<DaemonStatus>;
+
+    /// Get journal history entries with optional filtering.
+    pub async fn get_history(
+        &self,
+        count: Option<usize>,
+        since: Option<&str>,
+        trigger: Option<&str>,
+        selector_name: Option<&str>,
+    ) -> Result<Vec<serde_json::Value>>;
+
+    /// Get a single journal entry by sequence number.
+    pub async fn get_journal_entry(&self, seq: i64) -> Result<Option<serde_json::Value>>;
+
+    /// Revert system state to a previous journal snapshot.
+    /// If dry_run is true, returns what would change without applying.
+    pub async fn revert(&self, target_seq: i64, dry_run: bool) -> Result<(ApplyReport, String)>;
 
     /// Get system overview (daemon status, interfaces, policies, DHCP state).
     pub async fn get_show_info(&self) -> Result<ShowInfo>;
@@ -195,6 +238,27 @@ The socket is:
 - Returns: StateDiff with the operations that would be performed.
 - Errors: `InvalidPolicy`, `BackendError`.
 
+**GetStatus**:
+- Input: none.
+- Returns: `DaemonStatus` with uptime, active policy count, and running factory details.
+- Errors: `InternalError` on unexpected failures.
+
+**GetHistory**:
+- Input: optional filters — `count` (max entries), `since` (ISO 8601 or relative duration), `trigger` (trigger type name), `selector_name` (entity name filter).
+- Returns: array of journal entries as JSON objects. Entries are returned in reverse chronological order.
+- Errors: `InternalError` on unexpected failures.
+
+**GetJournalEntry**:
+- Input: `seq` (sequence number, positive absolute or negative offset from end).
+- Returns: the full journal entry as a JSON object, or null if not found.
+- Errors: `EntryNotFound` if the sequence number doesn't exist. `InternalError` on unexpected failures.
+
+**Revert**:
+- Input: `target_seq` (the journal sequence number to revert to), `dry_run` (if true, preview only).
+- Semantics: looks up the state snapshot from the target journal entry, computes a diff against the current system state, and applies the diff (unless dry_run). Records a new journal entry with trigger type "revert".
+- Returns: `ApplyReport` with the results and the timestamp of the target entry.
+- Errors: `EntryNotFound` if the target entry doesn't exist. `BackendError` if apply fails. `PermissionDenied` if the client is not root (unless dry_run=true).
+
 **GetShowInfo**:
 - Input: none.
 - The daemon enumerates all system interfaces via the backend (`query_all()`), cross-references each with the policy store (to find policies targeting that interface) and the factory manager (to find DHCP state), and builds the `ShowInfo` response.
@@ -203,6 +267,24 @@ The socket is:
 - `InterfaceInfo.policies` is present (possibly empty array) for all interfaces when the daemon has policy data. The CLI sets it to absent when fabricating the response in daemon-free mode.
 - `InterfaceInfo.dhcp` is present only for interfaces with a DHCP factory. `DhcpInfo.lease_address`, `lease_time_secs`, and `lease_remaining_secs` are present only when `state` is `"running"` (not `"waiting"`).
 - Errors: `InternalError` on unexpected failures.
+
+### Per-method authorization
+
+The daemon socket is accessible to non-root users, but write operations that mutate system state require root (uid 0). A `requires_root()` function in the server checks the client's uid via `SO_PEERCRED` and enforces authorization per method:
+
+| Method | Requires root |
+|---|---|
+| SubmitPolicies | yes |
+| Query | no |
+| DryRun | no |
+| GetStatus | no |
+| GetHistory | no |
+| GetJournalEntry | no |
+| Revert (dry_run=false) | yes |
+| Revert (dry_run=true) | no |
+| GetShowInfo | no |
+
+Non-root clients calling a root-required method receive a `PermissionDenied` error with a message indicating the method requires root.
 
 ### Type mapping
 
@@ -248,7 +330,7 @@ Feature: Varlink API definition
     Given the file src/io.netfyr.varlink exists
     When it is parsed by a Varlink interface parser
     Then it parses without errors
-    And it defines 4 methods: SubmitPolicies, Query, DryRun, GetShowInfo
+    And it defines 8 methods: SubmitPolicies, Query, DryRun, GetStatus, GetHistory, GetJournalEntry, Revert, GetShowInfo
 
   Scenario: Client connects to daemon socket
     Given the daemon is running and listening on /run/netfyr/netfyr.sock
@@ -303,6 +385,68 @@ Feature: Varlink API definition
     And interfaces has 3 elements
     And eth0's entry has a policies array and a dhcp object
     And lo's entry has no policies or dhcp
+
+  Scenario: GetStatus returns daemon status
+    Given a connected VarlinkClient
+    And the daemon has been running for 60 seconds with 2 active policies and 1 DHCP factory
+    When get_status is called
+    Then a DaemonStatus is returned with uptime_seconds >= 60
+    And active_policies = 2
+    And running_factories has 1 element with factory_type, interface_name, and state
+
+  Scenario: GetHistory returns filtered journal entries
+    Given a connected VarlinkClient
+    And the journal has 10 entries with various triggers
+    When get_history(count: 5, trigger: "apply") is called
+    Then at most 5 entries are returned
+    And each entry has trigger type matching "apply"
+
+  Scenario: GetJournalEntry returns a single entry
+    Given a connected VarlinkClient
+    And the journal has entry seq=10
+    When get_journal_entry(seq: 10) is called
+    Then the response contains the full journal entry as JSON
+    And the entry has seq, timestamp, trigger, and outcome fields
+
+  Scenario: GetJournalEntry for nonexistent seq returns EntryNotFound
+    Given a connected VarlinkClient
+    When get_journal_entry(seq: 9999) is called
+    Then an EntryNotFound error is returned
+
+  Scenario: Revert applies changes from a previous state
+    Given a connected VarlinkClient
+    And journal entry seq=5 contains a state snapshot
+    When revert(target_seq: 5, dry_run: false) is called
+    Then the system state is restored to match the seq=5 snapshot
+    And an ApplyReport is returned with the results
+    And a new journal entry with trigger "revert" is recorded
+
+  Scenario: Revert dry-run previews without applying
+    Given a connected VarlinkClient
+    And journal entry seq=5 contains a state snapshot
+    When revert(target_seq: 5, dry_run: true) is called
+    Then an ApplyReport is returned showing what would change
+    And the system state is not modified
+
+  Scenario: Non-root client can call read-only methods
+    Given a VarlinkClient connected as a non-root user (uid != 0)
+    When query(), get_status(), get_history(), get_journal_entry(), dry_run(), or get_show_info() is called
+    Then the call succeeds without error
+
+  Scenario: Non-root client cannot call write methods
+    Given a VarlinkClient connected as a non-root user (uid != 0)
+    When submit_policies() is called
+    Then a PermissionDenied error is returned
+
+  Scenario: Non-root client cannot revert with dry_run=false
+    Given a VarlinkClient connected as a non-root user (uid != 0)
+    When revert(target_seq: 5, dry_run: false) is called
+    Then a PermissionDenied error is returned
+
+  Scenario: Non-root client can revert with dry_run=true
+    Given a VarlinkClient connected as a non-root user (uid != 0)
+    When revert(target_seq: 5, dry_run: true) is called
+    Then the call succeeds without error
 
   Scenario: Type conversion roundtrip
     Given a netfyr-policy Policy object

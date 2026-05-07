@@ -130,6 +130,18 @@ The `Value` enum must implement `Into<serde_json::Value>` for schema validation:
 - `Value::List(v)` -> JSON array
 - `Value::Map(m)` -> JSON object
 
+### Schema-to-code divergence protection
+
+The schema is the single source of truth for field names and their writable/read-only classification. To prevent silent drift between the schema and the backend query/apply code, the `SchemaRegistry` tests include pinned-set assertions:
+
+1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list (e.g., `["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "speed"]`). If a field is added or removed from the JSON schema without updating the backend, this test fails.
+
+2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list (e.g., `["addresses", "enabled", "mtu", "routes"]`).
+
+3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list (e.g., `["carrier", "dns_servers", "driver", "mac", "name", "speed"]`).
+
+Each assertion message instructs the developer to update the test AND the corresponding backend code when the schema changes. This prevents a common class of bug where a schema change compiles cleanly but breaks at runtime because the query or apply layer doesn't know about the new field.
+
 ## Depends on
 - SPEC-002
 - SPEC-005
@@ -243,6 +255,23 @@ Feature: Field info queries
     Given a new SchemaRegistry
     When field_info("ethernet", "nonexistent") is called
     Then it returns None
+
+Feature: Schema-to-code divergence protection
+  Scenario: Ethernet schema fields match pinned set
+    Given a new SchemaRegistry
+    When all field names from the ethernet schema are collected and sorted
+    Then they match the expected pinned set exactly
+    And adding or removing a field from the JSON schema without updating the test causes a failure
+
+  Scenario: Ethernet writable fields match pinned set
+    Given a new SchemaRegistry
+    When fields with x-netfyr-writable=true are collected and sorted
+    Then they match the expected writable set exactly
+
+  Scenario: Ethernet read-only fields match pinned set
+    Given a new SchemaRegistry
+    When fields with x-netfyr-writable=false are collected and sorted
+    Then they match the expected read-only set exactly
 
 Feature: Unknown entity type handling
   Scenario: Validate state with unknown entity type

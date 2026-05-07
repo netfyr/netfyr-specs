@@ -1,16 +1,19 @@
 # SPEC-001: Workspace Setup
 
 ## What
-Set up the Rust workspace with a root `Cargo.toml` and seven crates under `crates/`:
+Set up the Rust workspace with a root `Cargo.toml` and ten crates:
 - `netfyr-state` (library) -- core state types and set operations
 - `netfyr-reconcile` (library) -- reconciliation engine
 - `netfyr-backend` (library) -- backend trait and rtnetlink implementation
 - `netfyr-policy` (library) -- policy types and factories
 - `netfyr-varlink` (library) -- Varlink protocol definitions and client/server
+- `netfyr-journal` (library) -- append-only NDJSON journal for change recording
 - `netfyr-cli` (binary) -- user-facing CLI
 - `netfyr-daemon` (binary) -- long-running daemon for dynamic factories
+- `netfyr-test-utils` (library) -- shared test helpers (`NetnsGuard`, `DnsmasqGuard`, veth pair creation)
+- `xtask` (binary, not shipped) -- development automation (man page generation via `clap_mangen`)
 
-Each library crate contains a `Cargo.toml` and `src/lib.rs`. The binary crates contain a `Cargo.toml` and `src/main.rs` with a minimal `fn main()`.
+The first eight crates live under `crates/`. `xtask` lives at the workspace root following the standard Rust xtask pattern. Library crates contain a `Cargo.toml` and `src/lib.rs`. Binary crates contain a `Cargo.toml` and `src/main.rs`.
 
 Integration tests live in `tests/` as shell scripts (see "Integration test infrastructure" below).
 
@@ -46,8 +49,14 @@ Developers clone the repository and run `cargo build` to compile all crates. The
   - `crates/netfyr-varlink/src/lib.rs`
   - `crates/netfyr-cli/Cargo.toml`
   - `crates/netfyr-cli/src/main.rs`
+  - `crates/netfyr-journal/Cargo.toml`
+  - `crates/netfyr-journal/src/lib.rs`
   - `crates/netfyr-daemon/Cargo.toml`
   - `crates/netfyr-daemon/src/main.rs`
+  - `crates/netfyr-test-utils/Cargo.toml`
+  - `crates/netfyr-test-utils/src/lib.rs`
+  - `xtask/Cargo.toml`
+  - `xtask/src/main.rs`
   - `tests/helpers.sh` (shared shell functions for integration tests)
   - `README.md` (project overview, usage, build/test instructions)
 - Dependencies (external crates): none at this stage (stubs only)
@@ -63,8 +72,11 @@ members = [
     "crates/netfyr-backend",
     "crates/netfyr-policy",
     "crates/netfyr-varlink",
+    "crates/netfyr-journal",
     "crates/netfyr-cli",
     "crates/netfyr-daemon",
+    "crates/netfyr-test-utils",
+    "xtask",
 ]
 
 [workspace.features]
@@ -267,7 +279,7 @@ bash tests/401-dhcpv4-lease.sh
 The root `README.md` provides a project overview, usage examples, build/test instructions, and the architecture diagram. It should cover:
 
 - **Project summary**: one-paragraph description of what netfyr does (declarative network configuration for Linux via netlink, policy-based with per-field priority reconciliation, daemon for DHCP factory lifecycle).
-- **Architecture**: the seven-crate layered structure (state, policy, reconcile, backend, varlink, cli, daemon) with a brief description of each crate's role.
+- **Architecture**: the ten-crate layered structure (state, policy, reconcile, backend, varlink, cli, daemon) with a brief description of each crate's role.
 - **Usage examples**: `netfyr apply`, `netfyr query`, daemon mode with systemd, `--dry-run`.
 - **Building**: `cargo build`, per-crate builds, feature flags (`--features dhcp,systemd`).
 - **Testing**: `cargo test`, `make integration-test`, `make integration-test SPEC=NNN`. Note that integration tests use `unshare --user --net` and require no root.
@@ -288,7 +300,7 @@ Feature: Rust workspace setup
     Given a fresh clone of the repository
     When the developer runs "cargo build" from the project root
     Then the build succeeds with exit code 0
-    And all 7 crates are compiled
+    And all 10 crates are compiled
 
   Scenario: Individual crate compiles in isolation
     Given the workspace is set up
@@ -299,7 +311,7 @@ Feature: Rust workspace setup
   Scenario: Workspace members are correctly listed
     Given the root Cargo.toml exists
     When the workspace members list is inspected
-    Then it contains exactly 7 entries: netfyr-state, netfyr-reconcile, netfyr-backend, netfyr-policy, netfyr-varlink, netfyr-cli, netfyr-daemon
+    Then it contains exactly 10 entries: netfyr-state, netfyr-reconcile, netfyr-backend, netfyr-policy, netfyr-varlink, netfyr-journal, netfyr-cli, netfyr-daemon, netfyr-test-utils, xtask
 
   Scenario: CLI crate produces a binary
     Given the workspace is set up
@@ -356,7 +368,7 @@ Feature: Rust workspace setup
     Given the workspace is set up
     When the file README.md is inspected
     Then it describes what netfyr does
-    And it lists the seven crates with their roles
+    And it lists the ten crates with their roles
     And it includes usage examples for apply and query commands
     And it includes build and test instructions
 ```

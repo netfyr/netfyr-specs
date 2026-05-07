@@ -97,7 +97,7 @@ impl Dhcpv4Factory {
     /// Sends FactoryEvent messages via state_tx when lease state changes.
     ///
     /// On start, the factory immediately produces a "pending state" with
-    /// `operstate: up` for the interface. This ensures that:
+    /// `enabled: true` for the interface. This ensures that:
     /// 1. The interface is brought UP so DHCP discovery packets can be sent.
     /// 2. Reconciliation does not tear down the interface while DHCP is pending.
     /// Once a lease is acquired, the produced state is updated to include
@@ -112,10 +112,18 @@ impl Dhcpv4Factory {
     pub async fn stop(&mut self) -> Result<()>;
 
     /// Get the current produced state.
-    /// - Before lease: returns the pending state (operstate: up only).
-    /// - After lease: returns the full state (operstate: up + addresses + routes + dns).
+    /// - Before lease: returns the pending state (enabled: true only).
+    /// - After lease: returns the full state (enabled: true + addresses + routes + dns).
     /// - After stop: returns None.
     pub fn current_state(&self) -> Option<&State>;
+
+    /// Get cached lease timing info (lease total/remaining) for the show command.
+    pub fn lease_timing(&self) -> Option<LeaseTimingInfo>;
+}
+
+pub struct LeaseTimingInfo {
+    pub lease_time_secs: u64,
+    pub remaining_secs: u64,
 }
 ```
 
@@ -138,8 +146,8 @@ When the factory starts but has not yet acquired a lease, it immediately produce
 fn pending_state(interface: &str) -> State {
     let mut fields = BTreeMap::new();
     fields.insert(
-        FieldName::from("operstate"),
-        FieldValue::String("up".into()),
+        FieldName::from("enabled"),
+        FieldValue::Bool(true),
     );
     State {
         entity_type: EntityType::Ethernet,
@@ -161,16 +169,25 @@ fn lease_to_state(lease: &DhcpLease, interface: &str) -> State {
 
     // Interface must stay up
     fields.insert(
-        FieldName::from("operstate"),
-        FieldValue::String("up".into()),
+        FieldName::from("enabled"),
+        FieldValue::Bool(true),
     );
 
-    // IP address from the lease
+    // IP address from the lease, with kernel lifetime information.
+    // Addresses are stored as maps with `address`, `valid_lft`, and
+    // `preferred_lft` keys. The lifetime fields match what the kernel
+    // reports via IFA_CACHEINFO, enabling the diff engine to detect
+    // lifetime changes during renewals.
+    let mut addr_map = BTreeMap::new();
+    addr_map.insert(
+        "address".into(),
+        Value::String(format!("{}/{}", lease.ip, lease.subnet_mask_to_prefix())),
+    );
+    addr_map.insert("valid_lft".into(), Value::U64(lease.lease_time as u64));
+    addr_map.insert("preferred_lft".into(), Value::U64(lease.lease_time as u64));
     fields.insert(
         FieldName::from("addresses"),
-        FieldValue::List(vec![
-            FieldValue::String(format!("{}/{}", lease.ip, lease.subnet_mask_to_prefix())),
-        ]),
+        FieldValue::List(vec![FieldValue::Map(addr_map)]),
     );
 
     // Default gateway (option 3)
@@ -178,7 +195,8 @@ fn lease_to_state(lease: &DhcpLease, interface: &str) -> State {
     // query layer (build_route_value in ethernet.rs). Without it, the route
     // maps compare unequal, causing the diff engine to generate simultaneous
     // add+remove for the same destination -- the add is skipped (EEXIST) and
-    // the remove succeeds, deleting the default route.
+    // the remove succeeds, deleting the default route. Metric 100 matches the
+    // kernel default for DHCP-acquired routes.
     if let Some(gateway) = &lease.gateway {
         fields.insert(
             FieldName::from("routes"),
@@ -186,7 +204,7 @@ fn lease_to_state(lease: &DhcpLease, interface: &str) -> State {
                 FieldValue::Map(btreemap! {
                     "destination".into() => FieldValue::String("0.0.0.0/0".into()),
                     "gateway".into() => FieldValue::String(gateway.to_string()),
-                    "metric".into() => FieldValue::U64(0),
+                    "metric".into() => FieldValue::U64(100),
                 }),
             ]),
         );
@@ -296,8 +314,8 @@ Feature: DHCPv4 factory
   Scenario: Lease produces correct State fields
     Given a DHCP lease with IP 10.0.1.50, mask 255.255.255.0, gateway 10.0.1.1, DNS 10.0.1.2
     When lease_to_state is called
-    Then the State has addresses=["10.0.1.50/24"]
-    And the State has routes with destination="0.0.0.0/0" gateway="10.0.1.1" metric=0
+    Then the State has addresses=[{address: "10.0.1.50/24", valid_lft: 3600, preferred_lft: 3600}]
+    And the State has routes with destination="0.0.0.0/0" gateway="10.0.1.1" metric=100
     And the State has dns_servers=["10.0.1.2"]
 
   Scenario: Factory sends LeaseRenewed on renewal
@@ -325,18 +343,18 @@ Feature: DHCPv4 factory
   Scenario: current_state returns pending state before lease
     Given a newly started factory on interface "eth0"
     When current_state() is called before any lease is acquired
-    Then it returns Some(State) with operstate=up and no addresses/routes
+    Then it returns Some(State) with enabled=true and no addresses/routes
     And the state's selector matches interface "eth0"
 
   Scenario: current_state returns full state after lease
     Given a factory that has acquired a lease with IP 10.0.1.50/24
     When current_state() is called
-    Then it returns Some(State) with operstate=up, addresses, routes, and dns
+    Then it returns Some(State) with enabled=true, addresses, routes, and dns
 
   Scenario: Pending state ensures interface is UP for DHCP discovery
     Given an interface "eth0" that is currently link-down
     When a Dhcpv4Factory is started on "eth0"
-    Then the factory's pending state contains operstate=up
+    Then the factory's pending state contains enabled=true
     And after reconciliation applies this state, "eth0" is brought up
     And the factory can send DHCP discovery packets
 

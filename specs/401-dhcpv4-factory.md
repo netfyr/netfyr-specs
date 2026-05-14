@@ -85,10 +85,10 @@ pub struct Dhcpv4Factory {
 }
 
 pub enum FactoryEvent {
-    LeaseAcquired { policy_id: PolicyId, state: State },
-    LeaseRenewed { policy_id: PolicyId, state: State },
-    LeaseExpired { policy_id: PolicyId },
-    Error { policy_id: PolicyId, error: String },
+    LeaseAcquired { policy_name: String, state: State },
+    LeaseRenewed { policy_name: String, state: State },
+    LeaseExpired { policy_name: String },
+    Error { policy_name: String, error: String },
 }
 
 impl Dhcpv4Factory {
@@ -104,7 +104,8 @@ impl Dhcpv4Factory {
     /// addresses, routes, and DNS servers from the lease (operstate: up is retained).
     pub async fn start(
         interface: &str,
-        policy_id: PolicyId,
+        policy_name: &str,
+        priority: u32,
         state_tx: mpsc::Sender<FactoryEvent>,
     ) -> Result<Self>;
 
@@ -143,16 +144,19 @@ pub struct LeaseTimingInfo {
 When the factory starts but has not yet acquired a lease, it immediately produces a minimal state that ensures the interface is link-up:
 
 ```rust
-fn pending_state(interface: &str) -> State {
-    let mut fields = BTreeMap::new();
+fn pending_state(interface: &str, policy_name: &str, priority: u32) -> State {
+    let mut fields = IndexMap::new();
     fields.insert(
-        FieldName::from("enabled"),
-        FieldValue::Bool(true),
+        "enabled".to_string(),
+        FieldValue { value: Value::Bool(true), provenance: Provenance::UserConfigured },
     );
     State {
-        entity_type: EntityType::Ethernet,
-        selector: Selector { name: Some(interface.to_string()), ..Default::default() },
+        entity_type: "ethernet".to_string(),
+        selector: Selector::with_name(interface),
         fields,
+        metadata: StateMetadata::new(),
+        policy_ref: Some(policy_name.to_string()),
+        priority,
     }
 }
 ```
@@ -164,13 +168,13 @@ This solves the chicken-and-egg problem: DHCP requires the interface to be UP to
 When a lease is acquired, the factory updates its produced state to include the full lease data. The `operstate: up` field is retained:
 
 ```rust
-fn lease_to_state(lease: &DhcpLease, interface: &str) -> State {
-    let mut fields = BTreeMap::new();
+fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priority: u32) -> State {
+    let mut fields = IndexMap::new();
 
     // Interface must stay up
     fields.insert(
-        FieldName::from("enabled"),
-        FieldValue::Bool(true),
+        "enabled".to_string(),
+        FieldValue { value: Value::Bool(true), provenance: Provenance::UserConfigured },
     );
 
     // IP address from the lease, with kernel lifetime information.
@@ -178,54 +182,49 @@ fn lease_to_state(lease: &DhcpLease, interface: &str) -> State {
     // `preferred_lft` keys. The lifetime fields match what the kernel
     // reports via IFA_CACHEINFO, enabling the diff engine to detect
     // lifetime changes during renewals.
-    let mut addr_map = BTreeMap::new();
-    addr_map.insert(
-        "address".into(),
-        Value::String(format!("{}/{}", lease.ip, lease.subnet_mask_to_prefix())),
-    );
+    let mut addr_map = IndexMap::new();
+    addr_map.insert("address".into(), Value::String(format!("{}/{}", lease.ip, lease.subnet_mask_to_prefix())));
     addr_map.insert("valid_lft".into(), Value::U64(lease.lease_time as u64));
     addr_map.insert("preferred_lft".into(), Value::U64(lease.lease_time as u64));
     fields.insert(
-        FieldName::from("addresses"),
-        FieldValue::List(vec![FieldValue::Map(addr_map)]),
+        "addresses".to_string(),
+        FieldValue { value: Value::List(vec![Value::Map(addr_map)]), provenance: Provenance::UserConfigured },
     );
 
     // Default gateway (option 3)
     // The route map MUST include `metric` to match the format produced by the
     // query layer (build_route_value in ethernet.rs). Without it, the route
     // maps compare unequal, causing the diff engine to generate simultaneous
-    // add+remove for the same destination -- the add is skipped (EEXIST) and
-    // the remove succeeds, deleting the default route. Metric 100 matches the
-    // kernel default for DHCP-acquired routes.
+    // add+remove for the same destination.
     if let Some(gateway) = &lease.gateway {
+        let mut route = IndexMap::new();
+        route.insert("destination".into(), Value::String("0.0.0.0/0".into()));
+        route.insert("gateway".into(), Value::String(gateway.to_string()));
+        route.insert("metric".into(), Value::U64(100));
         fields.insert(
-            FieldName::from("routes"),
-            FieldValue::List(vec![
-                FieldValue::Map(btreemap! {
-                    "destination".into() => FieldValue::String("0.0.0.0/0".into()),
-                    "gateway".into() => FieldValue::String(gateway.to_string()),
-                    "metric".into() => FieldValue::U64(100),
-                }),
-            ]),
+            "routes".to_string(),
+            FieldValue { value: Value::List(vec![Value::Map(route)]), provenance: Provenance::UserConfigured },
         );
     }
 
-    // DNS servers (option 6) -- stored for reconciliation with dns entity
+    // DNS servers (option 6)
     if !lease.dns_servers.is_empty() {
         fields.insert(
-            FieldName::from("dns_servers"),
-            FieldValue::List(
-                lease.dns_servers.iter()
-                    .map(|s| FieldValue::String(s.to_string()))
-                    .collect()
-            ),
+            "dns_servers".to_string(),
+            FieldValue {
+                value: Value::List(lease.dns_servers.iter().map(|s| Value::String(s.to_string())).collect()),
+                provenance: Provenance::UserConfigured,
+            },
         );
     }
 
     State {
-        entity_type: EntityType::Ethernet,
-        selector: Selector { name: Some(interface.to_string()), ..Default::default() },
+        entity_type: "ethernet".to_string(),
+        selector: Selector::with_name(interface),
         fields,
+        metadata: StateMetadata::new(),
+        policy_ref: Some(policy_name.to_string()),
+        priority,
     }
 }
 ```

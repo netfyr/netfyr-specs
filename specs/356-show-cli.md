@@ -18,53 +18,31 @@ Daemon
 
 Interfaces
   enp7s0
+    State:     up, carrier
+    Addresses: 192.168.1.10/24
     Policies:  server-network (dhcpv4)
     DHCP:      running
     Lease:     3600s total, 54m 12s remaining
+    Config:    applied
 
   enp1s0
+    State:     up, carrier
+    Addresses: 10.0.0.5/24, fd00::1/64
     Policies:  mgmt (static)
+    Config:    applied
 
   lo
 ```
 
-Multiple policies on the same interface:
+The text output includes per-interface lines for:
+- **State**: derived from `enabled` and `carrier` — `up, carrier`, `up, no-carrier`, `down, carrier`, or `down`. Only shown when `enabled` is present.
+- **Addresses**: comma-separated list of IP addresses. Omitted when empty.
+- **Policies**: comma-separated `name (type)` entries. Omitted for unmanaged interfaces.
+- **DHCP**: factory state (`running`, `waiting`). Omitted when no DHCP factory.
+- **Lease**: total seconds and remaining time. Only shown when DHCP is `running`.
+- **Config**: `applied` (green) or `drifted` (red). When drifted, per-field details follow. Only shown when `config_state` is present.
 
-```
-$ netfyr show
-Daemon
-  Status:  running
-  Uptime:  2h 15m
-
-Interfaces
-  enp7s0
-    Policies:  server-mtu (static), server-dhcp (dhcpv4)
-    DHCP:      running
-    Lease:     3600s total, 54m 12s remaining
-
-  enp1s0
-    Policies:  mgmt (static)
-
-  lo
-```
-
-DHCP factory in waiting state:
-
-```
-$ netfyr show
-Daemon
-  Status:  running
-  Uptime:  1m 3s
-
-Interfaces
-  enp7s0
-    Policies:  server-dhcp (dhcpv4)
-    DHCP:      waiting
-
-  lo
-```
-
-Only static policies (no DHCP factories):
+Configuration drift example:
 
 ```
 $ netfyr show
@@ -74,14 +52,16 @@ Daemon
 
 Interfaces
   enp7s0
+    State:     up, carrier
+    Addresses: 192.168.1.10/24
     Policies:  server-net (static)
-
-  lo
+    Config:    drifted
+               - mtu: expected 9000, actual 1500
 ```
 
 ### Daemon not running
 
-When the daemon is not running, the command still succeeds (exit 0). It shows daemon status as "not running" and lists all system interfaces without policy or DHCP details (since those require the daemon).
+When the daemon is not running, the command still succeeds (exit 0). It shows daemon status as "not running" and lists all system interfaces with their state and addresses (queried directly from the backend) but without policy, DHCP, or config details.
 
 ```
 $ netfyr show
@@ -90,8 +70,15 @@ Daemon
 
 Interfaces
   enp7s0
+    State:     up, carrier
+    Addresses: 192.168.1.10/24
+
   enp1s0
+    State:     down
+
   lo
+    State:     up, carrier
+    Addresses: 127.0.0.1/8, ::1/128
 ```
 
 ### JSON output
@@ -106,6 +93,9 @@ $ netfyr show -o json
   "interfaces": [
     {
       "name": "enp7s0",
+      "enabled": true,
+      "carrier": true,
+      "addresses": ["192.168.1.10/24"],
       "policies": [
         {"name": "server-network", "type": "dhcpv4"}
       ],
@@ -114,13 +104,18 @@ $ netfyr show -o json
         "lease_address": "192.168.122.63/24",
         "lease_time_secs": 3600,
         "lease_remaining_secs": 3252
-      }
+      },
+      "config_state": "applied"
     },
     {
       "name": "enp1s0",
+      "enabled": true,
+      "carrier": true,
+      "addresses": ["10.0.0.5/24"],
       "policies": [
         {"name": "mgmt", "type": "static"}
-      ]
+      ],
+      "config_state": "applied"
     },
     {
       "name": "lo"
@@ -129,7 +124,16 @@ $ netfyr show -o json
 }
 ```
 
-Interfaces with no policies omit the `policies` and `dhcp` fields from the JSON output (the fields are absent, not null). Factories in `"waiting"` state include a `dhcp` object with `"state": "waiting"` but omit `lease_address`, `lease_time_secs`, and `lease_remaining_secs`.
+Per-interface JSON fields:
+- `enabled` (optional bool): whether the interface is administratively up
+- `carrier` (optional bool): whether link carrier is present
+- `addresses` (optional array of strings): IP addresses; omitted when empty
+- `policies` (optional array): active policies; omitted for unmanaged interfaces
+- `dhcp` (optional object): DHCP factory state; omitted when no DHCP factory
+- `config_state` (optional string): `"applied"` or `"drifted"`; omitted for unmanaged interfaces
+- `config_drift` (optional array): drift details; each entry has `field_name` and `description`
+
+Interfaces with no policies omit `policies`, `dhcp`, `config_state`, and `config_drift` from the JSON output (absent, not null). Factories in `"waiting"` state include a `dhcp` object with `"state": "waiting"` but omit `lease_address`, `lease_time_secs`, and `lease_remaining_secs`.
 
 ### JSON output when daemon is not running
 
@@ -140,14 +144,14 @@ $ netfyr show -o json
     "status": "not_running"
   },
   "interfaces": [
-    {"name": "enp7s0"},
-    {"name": "enp1s0"},
-    {"name": "lo"}
+    {"name": "enp7s0", "enabled": true, "carrier": true, "addresses": ["192.168.1.10/24"]},
+    {"name": "enp1s0", "enabled": false},
+    {"name": "lo", "enabled": true, "carrier": true, "addresses": ["127.0.0.1/8", "::1/128"]}
   ]
 }
 ```
 
-When the daemon is not running, `daemon` has no `uptime_seconds` field and all interfaces are listed with only their `name`.
+When the daemon is not running, `daemon` has no `uptime_seconds` field and interfaces include `enabled`, `carrier`, and `addresses` from the direct backend query, but no policies, DHCP, or config state.
 
 ## Implementation details
 - Crate: `netfyr-cli`

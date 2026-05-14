@@ -32,20 +32,23 @@ The `StateDiff` contains a list of `DiffOperation` entries. Each has an operatio
 **Modify operation** (the common case):
 1. Look up the interface index by name.
 2. For each field change in the operation:
-   - `mtu`: `handle.link().set(index).mtu(value).execute()`
-   - `addresses` (add): For each new address, in the order they appear in the desired state list, `handle.address().add(index, address, prefix_len).execute()`. Order is significant: the kernel assigns addresses in the order they are added, and the first address becomes the primary (source) address. Only IPv4 addresses are supported.
-   - `addresses` (remove): For each removed address, `handle.address().del(index, address, prefix_len).execute()`
-   - `routes` (add): For each new route, `handle.route().add().output_interface(index).destination_prefix(dst, len).gateway(gw).execute()`
-   - `routes` (remove): For each removed route, look up the route and delete it via `handle.route().del(route_message).execute()`
-   - `operstate` (up/down): `handle.link().set(index).up().execute()` or `.down()`
-3. Read-only fields (`carrier`, `speed`, `mac`, `driver`) in the diff are skipped with a reason "read-only field". This is a defensive check — normally SPEC-203 excludes read-only fields from the diff, so this path should not trigger in practice.
+   - `mtu`: `handle.link().change(LinkUnspec::new_with_index(index).mtu(value).build()).execute()`
+   - `enabled`: `handle.link().change(...up().build()).execute()` or `.down()` to set IFF_UP/IFF_DOWN
+   - `addresses` (add): For each new address, in the order they appear in the desired state list, `handle.address().add(index, address, prefix_len).execute()`. Order is significant: the kernel assigns addresses in the order they are added, and the first address becomes the primary (source) address. Both IPv4 and IPv6 addresses are supported. Map-format addresses with `valid_lft`/`preferred_lft` have their `CacheInfo` attributes set on the request.
+   - `addresses` (replace): Existing addresses that carry lifetime attributes use `handle.address().add(...).replace()` semantics to update CacheInfo in-place.
+   - `addresses` (remove): For each removed address, `handle.address().del(msg).execute()`. Link-local IPv6 addresses (fe80::/10) are never removed.
+   - `routes` (add): For each new route, build a `RouteMessage` via `RouteMessageBuilder` with destination, gateway, metric, output interface, and optionally mtu (via `RouteMetric::Mtu`), table (via `table_id()`), and tos (via `header.tos`). The route is added with `NLM_F_APPEND` flag (equivalent to `ip route append`) so multiple routes with the same destination/metric can coexist.
+   - `routes` (remove): For each removed route, look up the route message and delete it via `handle.route().del(route_message).execute()`. Kernel-managed routes (protocol=kernel) are skipped during removal.
+3. Read-only fields (`carrier`, `speed`, `mac`, `driver`, `dns_servers`) in the diff are skipped. This is a defensive check — normally SPEC-203 excludes read-only fields from the diff.
 
 **Remove operation** (deconfigure an interface):
 1. Look up the interface index by name.
 2. Remove all addresses: iterate current addresses, delete each.
 3. Remove all routes associated with the interface.
-4. Set link down: `handle.link().set(index).down().execute()`
+4. Set link down: `handle.link().change(LinkUnspec::new_with_index(index).down().build()).execute()`
 5. Note: physical ethernet interfaces are not deleted from the system -- only deconfigured. The "remove" operation removes the netfyr-managed configuration, not the hardware.
+
+Both address and route removal queries both IPv4 and IPv6 families.
 
 ### dry_run implementation
 
@@ -73,8 +76,8 @@ Operations should be idempotent where possible:
 ### Ordering within a single entity
 
 When modifying an entity, field changes are applied in a specific order:
-1. Link-level changes first (mtu, link up/down).
-2. Address changes second. When replacing the address set: remove old addresses first, then add new addresses in the order they appear in the desired state list. This ensures the kernel's address order matches the YAML order, and the first address in the list becomes the primary (source) address.
+1. Link-level changes first (mtu, enabled up/down).
+2. Address changes second. When replacing the address set: remove old addresses first (skipping link-local IPv6), then add new ones in desired order, then replace existing ones that carry lifetimes. This ensures the kernel's address list order matches YAML order, and the first address in the policy becomes the primary (source) address.
 3. Route changes last (since routes depend on addresses for next-hop resolution).
 
 ## Depends on

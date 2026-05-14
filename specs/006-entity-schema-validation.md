@@ -16,11 +16,13 @@ Implement JSON Schema-based validation for entity types in `netfyr-state`. Schem
 2. **`EntitySchema`** -- Parsed representation of a JSON Schema for one entity type. Contains the raw JSON Schema for validation and parsed field metadata for programmatic access.
 
 3. **`FieldSchemaInfo`** -- Metadata about a single field:
-   - `field_type: FieldType` -- the expected type (String, U32, U64, Bool, Array, Object, IpAddress, IpNetwork, MacAddress)
+   - `field_type: FieldType` -- the expected type (String, Integer, Bool, Array, Object, IpAddress, IpNetwork, MacAddress)
    - `required: bool`
    - `writable: bool` -- false means read-only
+   - `keep_when_absent: bool` -- when true, the current kernel value is preserved if the field is absent from the desired state (e.g., `mtu`, `enabled`)
    - `constraints: Option<FieldConstraints>` -- min/max for integers, pattern for strings, item schema for arrays
    - `description: Option<String>`
+   - `comparison_keys: Vec<String>` -- for list-of-maps fields, two items are considered equal if they agree on these keys regardless of other keys (empty means use PartialEq)
 
 4. **`ValidationErrors`** -- A collection of `ValidationError` values, each containing:
    - `field: String` -- the field path (e.g., `"mtu"`, `"routes[0].gateway"`)
@@ -29,16 +31,33 @@ Implement JSON Schema-based validation for entity types in `netfyr-state`. Schem
 
 ### Ethernet schema
 
-The first schema to implement, embedded as a JSON Schema file:
+The ethernet entity schema is composed from three JSON Schema files via a custom `x-netfyr-inherit` mechanism:
 
-| Field | Type | Constraints | Required | Writable | Description |
-|---|---|---|---|---|---|
-| `mtu` | integer | min: 68, max: 65535 | no | yes | Maximum transmission unit |
-| `addresses` | array of strings | each item: IPv4 CIDR format (e.g., "10.0.1.50/24"); no duplicates allowed; order is preserved | no | yes | IPv4 addresses assigned to the interface |
-| `mac` | string | MAC address format (XX:XX:XX:XX:XX:XX) | no | **read-only** | Hardware MAC address |
-| `carrier` | boolean | — | no | **read-only** | Whether the link has carrier |
-| `speed` | integer | min: 0 | no | **read-only** | Link speed in Mbps |
-| `routes` | array of objects | see below | no | yes | Routes via this interface |
+- **`ethernet.json`** — entity-specific fields (`speed`, `driver`) plus the `x-netfyr-inherit: ["ip", "link"]` directive
+- **`ip.json`** — IP configuration properties shared across interface types (`addresses`, `routes`, `dns_servers`)
+- **`link.json`** — link-level properties shared across interface types (`name`, `mac`, `carrier`, `enabled`, `mtu`)
+
+At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragment properties into the entity schema (collisions panic). The resulting ethernet schema has these fields:
+
+| Field | Type | Constraints | Required | Writable | Fragment | Description |
+|---|---|---|---|---|---|---|
+| `name` | string | — | no | **read-only** | link | Interface name |
+| `mac` | string | MAC address format (XX:XX:XX:XX:XX:XX) | no | **read-only** | link | Hardware MAC address |
+| `carrier` | boolean | — | no | **read-only** | link | Whether the link has carrier |
+| `enabled` | boolean | — | no | yes (keep-when-absent) | link | Whether the interface is administratively enabled |
+| `mtu` | integer | min: 68, max: 65535 | no | yes (keep-when-absent) | link | Maximum transmission unit |
+| `addresses` | array | string CIDR or map with lifetimes; no duplicates; comparison-key: `address` | no | yes | ip | IP addresses (IPv4 and IPv6) assigned to the interface |
+| `routes` | array of objects | see below | no | yes | ip | Routes via this interface |
+| `dns_servers` | array of strings | — | no | **read-only** | ip | DNS server addresses |
+| `speed` | integer | min: 0 | no | **read-only** | ethernet | Link speed in Mbps |
+| `driver` | string | — | no | **read-only** | ethernet | Kernel driver name |
+
+Address items accept two formats:
+1. **String format**: a CIDR string (e.g., `"10.0.1.50/24"`, `"fe80::1/64"`)
+2. **Map format**: an object with a required `address` key (CIDR string) and optional `valid_lft` and `preferred_lft` keys (integer, seconds):
+   ```json
+   { "address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800 }
+   ```
 
 Route object schema:
 | Field | Type | Constraints | Required |
@@ -46,13 +65,19 @@ Route object schema:
 | `destination` | string | CIDR format | yes |
 | `gateway` | string | IP address format | no |
 | `metric` | integer | min: 0 | no |
+| `protocol` | string | — | no |
+| `mtu` | integer | min: 0 | no |
+| `table` | integer | min: 0, max: 4294967295 | no |
+| `tos` | integer | min: 0, max: 255 | no |
 
 ### Schema embedding
 
-Schemas are embedded in the binary using `include_str!()` on JSON files stored in the source tree. The `SchemaRegistry::new()` constructor loads and compiles all embedded schemas at initialization.
+Schemas are embedded in the binary using `include_str!()` on JSON files stored in the source tree. The `SchemaRegistry::new()` constructor loads all fragments, resolves `x-netfyr-inherit` directives, and compiles the resulting schemas.
 
 ```rust
 const ETHERNET_SCHEMA: &str = include_str!("schemas/ethernet.json");
+const IP_SCHEMA: &str = include_str!("schemas/ip.json");
+const LINK_SCHEMA: &str = include_str!("schemas/link.json");
 ```
 
 ## Why
@@ -71,7 +96,9 @@ Error: validation failed for ethernet/eth0:
 - Crate: `netfyr-state`
 - Files:
   - `src/schema.rs` -- `SchemaRegistry`, `EntitySchema`, `FieldSchemaInfo`, `ValidationErrors`, `ValidationError`, `ValidationErrorKind`, `FieldType`, `FieldConstraints`
-  - `src/schemas/ethernet.json` -- JSON Schema for the ethernet entity type
+  - `src/schemas/ethernet.json` -- JSON Schema for the ethernet entity type (references ip and link fragments)
+  - `src/schemas/ip.json` -- shared IP configuration properties (addresses, routes, dns_servers)
+  - `src/schemas/link.json` -- shared link-level properties (name, mac, carrier, enabled, mtu)
   - `src/lib.rs` -- update to re-export schema types
 - Dependencies (external crates):
   - `jsonschema` -- JSON Schema validation library
@@ -79,34 +106,39 @@ Error: validation failed for ethernet/eth0:
 
 ### JSON Schema file format
 
-The schema file is a standard JSON Schema (draft 2020-12 or 07) with custom extensions for netfyr-specific metadata:
+Each schema file is a standard JSON Schema (draft 2020-12) with custom extension properties:
 
+- **`x-netfyr-writable`** (boolean, default `false`): whether a field can be set in policies (`true`) or is read-only (`false`). Read-only fields only appear in query output.
+- **`x-netfyr-keep-when-absent`** (boolean, default `false`): when `true`, the current kernel value is preserved if the field is absent from the desired state. Used for fields like `mtu` and `enabled` that have a kernel default and should not be reset when a policy omits them.
+- **`x-netfyr-comparison-keys`** (array of strings): for list-of-maps fields, two items are considered equal if they agree on these keys. Used by `addresses` (comparison key: `"address"`) so that two address entries with the same CIDR but different lifetimes are treated as the same address.
+- **`x-netfyr-inherit`** (array of strings): declares which fragment schemas to merge into this entity schema. Each entry names a fragment file (e.g., `"ip"` → `ip.json`). Fragment properties are merged into the entity's `properties` map; collisions panic at startup.
+
+The `additionalProperties: false` setting on entity schemas ensures unknown fields are rejected.
+
+Example entity schema (ethernet.json):
 ```json
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "ethernet",
   "description": "Ethernet interface entity",
   "type": "object",
+  "additionalProperties": false,
+  "x-netfyr-inherit": ["ip", "link"],
   "properties": {
-    "mtu": {
+    "speed": {
       "type": "integer",
-      "minimum": 68,
-      "maximum": 65535,
-      "description": "Maximum transmission unit",
-      "x-netfyr-writable": true
+      "minimum": 0,
+      "description": "Link speed in Mbps",
+      "x-netfyr-writable": false
     },
-    "mac": {
+    "driver": {
       "type": "string",
-      "pattern": "^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$",
-      "description": "Hardware MAC address",
+      "description": "Kernel driver name",
       "x-netfyr-writable": false
     }
-  },
-  "additionalProperties": false
+  }
 }
 ```
-
-The `x-netfyr-writable` extension property indicates whether a field can be set in policies (true) or is read-only (false, default for query-only fields). The `additionalProperties: false` setting ensures unknown fields are rejected.
 
 ### Validation flow
 1. Look up schema for `entity_state.entity_type`
@@ -116,8 +148,7 @@ The `x-netfyr-writable` extension property indicates whether a field can be set 
 5. Collect all validation errors
 6. If `validate_writable()`, additionally check each field against `x-netfyr-writable` metadata
 7. Run netfyr-specific validation rules beyond what JSON Schema covers:
-   - **Duplicate address check**: if `addresses` contains duplicate CIDR strings, report a `ConstraintViolation` for each duplicate.
-   - **IPv4-only check**: if any address in `addresses` is an IPv6 address (contains `:`), report an `InvalidFormat` error. IPv6 is not supported in this version.
+   - **Duplicate address check**: if `addresses` contains duplicate entries, report a `ConstraintViolation` for each duplicate. For string-format entries, the CIDR string is compared directly. For map-format entries, the `address` key is used for comparison (so two maps with the same `address` but different lifetimes are considered duplicates).
 
 ### Converting Value to JSON for validation
 The `Value` enum must implement `Into<serde_json::Value>` for schema validation:
@@ -136,9 +167,9 @@ The schema is the single source of truth for field names and their writable/read
 
 1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list (e.g., `["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "speed"]`). If a field is added or removed from the JSON schema without updating the backend, this test fails.
 
-2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list (e.g., `["addresses", "enabled", "mtu", "routes"]`).
+2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list: `["addresses", "enabled", "mtu", "routes"]`.
 
-3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list (e.g., `["carrier", "dns_servers", "driver", "mac", "name", "speed"]`).
+3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list: `["carrier", "dns_servers", "driver", "mac", "name", "speed"]`.
 
 Each assertion message instructs the developer to update the test AND the corresponding backend code when the schema changes. This prevents a common class of bug where a schema change compiles cleanly but breaks at runtime because the query or apply layer doesn't know about the new field.
 
@@ -230,14 +261,26 @@ Feature: Ethernet schema validation
     And the errors include a ConstraintViolation error for field "addresses"
     And the message mentions duplicate address "10.0.1.50/24"
 
-  Scenario: IPv6 addresses are rejected
+  Scenario: IPv6 addresses are accepted
     Given an State with entity_type "ethernet" and fields:
       | field     | value              |
       | addresses | ["fe80::1/64"]     |
     When validate() is called
-    Then it returns ValidationErrors
-    And the errors include an InvalidFormat error for field "addresses"
-    And the message mentions that IPv6 is not supported
+    Then it returns Ok
+
+  Scenario: Map-format addresses with lifetimes are accepted
+    Given an State with entity_type "ethernet" and fields:
+      | field     | value                                                                  |
+      | addresses | [{"address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800}] |
+    When validate() is called
+    Then it returns Ok
+
+  Scenario: Route with extended attributes is accepted
+    Given an State with entity_type "ethernet" and fields:
+      | field  | value                                                                                  |
+      | routes | [{"destination": "10.0.0.0/8", "gateway": "10.0.1.1", "metric": 100, "mtu": 1400, "table": 100, "tos": 16}] |
+    When validate() is called
+    Then it returns Ok
 
 Feature: Field info queries
   Scenario: Query field metadata

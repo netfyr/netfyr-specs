@@ -53,7 +53,7 @@ Dependencies only point backward (lower numbers). No forward references.
 
 ## Read-only fields
 
-Ethernet entity fields marked `x-netfyr-writable: false` in the JSON schema: `mac`, `carrier`, `speed`, `driver`, `name`, `operstate`. These appear in query results but are excluded from diffs and cannot be set by policies.
+Ethernet entity fields marked `x-netfyr-writable: false` in the JSON schema: `mac`, `carrier`, `speed`, `driver`, `name`, `dns_servers`. These appear in query results but are excluded from diffs and cannot be set by policies.
 
 ## Common pitfalls
 

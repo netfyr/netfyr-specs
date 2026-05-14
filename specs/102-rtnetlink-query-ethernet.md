@@ -40,8 +40,8 @@ The query result is a `StateSet` containing `State` entries that the CLI formats
   2. Filter to only ethernet interfaces (check `ARPHRD_ETHER` link type, exclude virtual types like vlan/bridge/bond by checking `link_info` kind attribute).
   3. If selector is provided, further filter by matching criteria.
   4. For each matching link, extract attributes into `State` fields.
-  5. Use `handle.address().get().execute()` to dump addresses, match by interface index. Only IPv4 addresses are included; IPv6 addresses are filtered out. The addresses are returned in the order reported by the kernel (which matches the order they were added).
-  6. Use `handle.route().get(IpVersion::V4).execute()` to dump IPv4 routes, match by output interface index. IPv6 routes are not queried.
+  5. Use `handle.address().get().execute()` to dump all addresses (IPv4 and IPv6), match by interface index. The addresses are returned in the order reported by the kernel (which matches the order they were added).
+  6. Dump routes for both IPv4 (`AddressFamily::Inet`) and IPv6 (`AddressFamily::Inet6`), match by output interface index. Kernel-managed routes (protocol=kernel) are filtered out. The `protocol` field is stripped from the remaining routes so they match the desired state from policies.
   7. Build and return `StateSet`.
 
 ### Field mapping (netlink attributes to State fields)
@@ -51,12 +51,12 @@ The query result is a `StateSet` containing `State` entries that the CLI formats
 | `name` | `IFLA_IFNAME` from link message | String, always present |
 | `mtu` | `IFLA_MTU` from link message | u32 |
 | `mac` | `IFLA_ADDRESS` from link message | 6-byte hardware address, formatted as `aa:bb:cc:dd:ee:ff` |
-| `carrier` | `IFLA_CARRIER` from link message | bool (1 = up, 0 = down) |
-| `speed` | Read from `/sys/class/net/<name>/speed` | u32 in Mbps; may be unavailable if link is down, set to None |
-| `driver` | `IFLA_INFO_KIND` or `/sys/class/net/<name>/device/driver` symlink | String, e.g., `e1000`, `ixgbe` |
-| `operstate` | `IFLA_OPERSTATE` from link message | Enum: Up, Down, Dormant, etc. |
-| `addresses` | From address dump (`RTM_GETADDR`), filtered by `ifa_index`, IPv4 only | List of IPv4 CIDR strings, e.g., `["10.0.1.50/24", "10.0.2.50/24"]`; order matches kernel addition order |
-| `routes` | From route dump (`RTM_GETROUTE`), filtered by `oif` | List of route objects with destination, gateway, metric, scope |
+| `carrier` | `IFLA_CARRIER` from link message | bool (1 = up, 0 = down; absent defaults to false) |
+| `enabled` | `IFF_UP` flag from link header | bool; true if the interface is administratively up |
+| `speed` | Read from `/sys/class/net/<name>/speed` | u64 in Mbps; may be unavailable if link is down, set to None |
+| `driver` | `/sys/class/net/<name>/device/driver` symlink basename | String, e.g., `e1000`, `ixgbe`; None for virtual interfaces |
+| `addresses` | From address dump (`RTM_GETADDR`), filtered by `ifa_index`, IPv4 and IPv6 | List of CIDR strings, e.g., `["10.0.1.50/24", "fe80::1/64"]`; order matches kernel addition order |
+| `routes` | From route dump (`RTM_GETROUTE`), filtered by `oif`, IPv4 and IPv6 | List of route objects with destination, gateway, metric, mtu, table, tos; kernel-managed routes (protocol=kernel) are excluded; the protocol field is stripped from output |
 
 ### Selector matching
 
@@ -114,11 +114,10 @@ Feature: Query ethernet interfaces via rtnetlink
     And the entity has selector name "eth0"
     And the entity has the correct mtu, mac, and carrier values for eth0
 
-  Scenario: Query ethernet interface includes IPv4 addresses
-    Given an ethernet interface "eth0" with addresses "10.0.1.50/24" and "10.0.2.50/24"
+  Scenario: Query ethernet interface includes IPv4 and IPv6 addresses
+    Given an ethernet interface "eth0" with addresses "10.0.1.50/24" and "fe80::1/64"
     When query is called for "eth0"
-    Then the entity's "addresses" field contains ["10.0.1.50/24", "10.0.2.50/24"]
-    And IPv6 addresses (e.g., fe80::) are excluded
+    Then the entity's "addresses" field contains ["10.0.1.50/24", "fe80::1/64"]
     And the addresses field has provenance KernelDefault
     And the address order matches the order they were added to the kernel
 
@@ -126,8 +125,10 @@ Feature: Query ethernet interfaces via rtnetlink
     Given an ethernet interface "eth0" with a default route via "10.0.1.1"
     And a subnet route "10.0.1.0/24" directly connected
     When query is called for "eth0"
-    Then the entity's "routes" field contains the default route and the connected route
-    And each route has destination, gateway (if applicable), and metric fields
+    Then the entity's "routes" field contains the default route (non-kernel routes only)
+    And each route has destination, gateway (if applicable), metric, and optionally mtu, table, tos fields
+    And kernel-managed routes (protocol=kernel) are excluded
+    And the protocol field is stripped from all returned routes
 
   Scenario: All queried fields have KernelDefault provenance
     Given an ethernet interface "eth0" with mtu 1500

@@ -132,8 +132,18 @@ type DaemonInfo (
 
 type InterfaceInfo (
     name: string,
+    enabled: ?bool,
+    carrier: ?bool,
+    addresses: ?[]string,
     policies: ?[]PolicyInfo,
-    dhcp: ?DhcpInfo
+    dhcp: ?DhcpInfo,
+    config_state: ?string,
+    config_drift: ?[]DriftEntry
+)
+
+type DriftEntry (
+    field_name: string,
+    description: string
 )
 
 type PolicyInfo (
@@ -207,6 +217,10 @@ impl VarlinkClient {
 }
 ```
 
+### Concurrent client handling
+
+The Varlink server spawns a task per client connection, enabling multiple CLI instances to communicate with the daemon simultaneously. Shared mutable state (PolicyStore, FactoryManager, Reconciler) is protected by `Arc<tokio::sync::Mutex<DaemonState>>`. Each connection is handled independently — a slow client does not block others.
+
 ### Socket path
 
 The default Varlink socket path is `/run/netfyr/netfyr.sock`. Both the daemon and CLI read the `NETFYR_SOCKET_PATH` environment variable to override this path (see SPEC-403 for daemon, SPEC-301/302 for CLI). The override is essential for integration tests, which run in user namespaces where `/run/netfyr/` is not writable.
@@ -264,8 +278,12 @@ The socket is:
 - The daemon enumerates all system interfaces via the backend (`query_all()`), cross-references each with the policy store (to find policies targeting that interface) and the factory manager (to find DHCP state), and builds the `ShowInfo` response.
 - Returns: `ShowInfo` with daemon status and per-interface details.
 - `DaemonInfo.status` is always `"running"` when called via Varlink (the method is only reachable when the daemon is running). `uptime_seconds` is present when status is `"running"`.
+- `InterfaceInfo.enabled` and `InterfaceInfo.carrier` reflect the link state from the backend query.
+- `InterfaceInfo.addresses` is present when the interface has IP addresses assigned.
 - `InterfaceInfo.policies` is present (possibly empty array) for all interfaces when the daemon has policy data. The CLI sets it to absent when fabricating the response in daemon-free mode.
 - `InterfaceInfo.dhcp` is present only for interfaces with a DHCP factory. `DhcpInfo.lease_address`, `lease_time_secs`, and `lease_remaining_secs` are present only when `state` is `"running"` (not `"waiting"`).
+- `InterfaceInfo.config_state` is `"applied"` or `"drifted"`, present only for managed interfaces.
+- `InterfaceInfo.config_drift` is present only when `config_state` is `"drifted"`, listing per-field details as `DriftEntry` objects with `field_name` and `description`.
 - Errors: `InternalError` on unexpected failures.
 
 ### Per-method authorization

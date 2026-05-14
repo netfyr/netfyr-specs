@@ -63,9 +63,9 @@ async fn main() -> Result<()> {
     let factory_manager = FactoryManager::new();
     factory_manager.start_factories(&policy_store.policies()).await?;
 
-    // 6. Run initial reconciliation and apply
+    // 6. Run initial reconciliation and apply (with DaemonStartup trigger)
     let reconciler = Reconciler::new();
-    reconciler.reconcile_and_apply(&policy_store, &factory_manager).await?;
+    reconciler.reconcile_and_apply(&policy_store, &factory_manager, Trigger::DaemonStartup).await?;
 
     // 7. Notify systemd that we're ready
     sd_notify::notify(true, &[sd_notify::NotifyState::Ready])?;
@@ -93,7 +93,7 @@ Manages the lifecycle of DHCPv4 factories.
 
 ```rust
 pub struct FactoryManager {
-    factories: HashMap<PolicyId, Dhcpv4Factory>,
+    factories: HashMap<String, Dhcpv4Factory>,  // keyed by policy name
     event_rx: mpsc::Receiver<FactoryEvent>,
     event_tx: mpsc::Sender<FactoryEvent>,
 }
@@ -129,17 +129,43 @@ Coordinates reconciliation and apply.
 ```rust
 pub struct Reconciler {
     backend_registry: BackendRegistry,
+    schema_registry: SchemaRegistry,
+    journal: Mutex<Option<Journal>>,
+    /// Set to `true` while reconcile_and_apply is running so the netlink
+    /// monitor can suppress self-generated change notifications.
+    is_applying: Arc<AtomicBool>,
+}
+
+pub struct ApplyResult {
+    pub report: ApplyReport,
+    pub conflicts: ConflictReport,
 }
 
 impl Reconciler {
     pub fn new() -> Self;
 
+    /// Signal that a reconcile-and-apply cycle is in progress.
+    pub fn set_applying(&self, applying: bool);
+
+    /// Returns `true` while a reconcile-and-apply cycle is in progress.
+    pub fn is_applying(&self) -> bool;
+
+    /// Return the set of managed entity names (interface names covered by policies).
+    pub fn managed_entity_names(
+        &self,
+        policy_store: &PolicyStore,
+        factory_manager: &FactoryManager,
+    ) -> HashSet<String>;
+
     /// Run full reconciliation: merge static policy states with factory-produced states,
-    /// query actual state, generate diff, and apply.
+    /// query actual state, generate diff, apply, and record the result in the journal.
+    /// The `trigger` parameter identifies what caused this reconciliation (used for
+    /// the journal entry).
     pub async fn reconcile_and_apply(
         &self,
         policy_store: &PolicyStore,
         factory_manager: &FactoryManager,
+        trigger: Trigger,
     ) -> Result<ApplyResult>;
 
     /// Dry-run: reconcile and diff, but don't apply.
@@ -148,19 +174,29 @@ impl Reconciler {
         policy_store: &PolicyStore,
         factory_manager: &FactoryManager,
     ) -> Result<StateDiff>;
+
+    /// Record external changes detected by the netlink monitor in the journal.
+    pub async fn record_external_change(
+        &self,
+        changed_entity_names: Vec<String>,
+        policy_store: &PolicyStore,
+    ) -> Result<()>;
 }
 ```
 
 The reconciliation flow inside `reconcile_and_apply`:
-1. Collect static policy states via `produce_all_static()`.
-2. Collect factory-produced states from `factory_manager.produced_states()`. Note: DHCPv4 factories that haven't acquired a lease yet still produce a pending state with `enabled: true` (see SPEC-401).
-3. Merge all into `Vec<PolicyInput>`.
-4. Run reconciliation engine (SPEC-201) to get effective state.
-5. **Compute managed entities**: build a `HashSet<EntityKey>` from the selectors of all policies in the policy store. This includes entities targeted by DHCP policies even if no lease exists yet.
-6. Query actual system state via backend.
-7. Generate diff via `generate_diff(desired, actual, managed_entities)` (SPEC-203). Only managed entities can be removed; unmanaged system entities are left untouched.
-8. Apply diff via backend (SPEC-103).
-9. Return `ApplyResult` with report.
+1. Set `is_applying = true` to suppress self-generated netlink events.
+2. Collect static policy states via `produce_all_static()`.
+3. Collect factory-produced states from `factory_manager.produced_states()`. Note: DHCPv4 factories that haven't acquired a lease yet still produce a pending state with `enabled: true` (see SPEC-401).
+4. Merge all into `Vec<PolicyInput>`.
+5. Run reconciliation engine (SPEC-201) to get effective state and conflict report.
+6. **Compute managed entities**: build a `HashSet<EntityKey>` from the selectors of all policies in the policy store. This includes entities targeted by DHCP policies even if no lease exists yet.
+7. Query actual system state via backend.
+8. Generate diff via `generate_diff(desired, actual, managed_entities)` (SPEC-203). Only managed entities can be removed; unmanaged system entities are left untouched.
+9. Apply diff via backend (SPEC-103).
+10. Record the result in the journal as a `JournalEntry` with the provided `trigger`.
+11. Set `is_applying = false`.
+12. Return `ApplyResult` with report and conflict report.
 
 ### Event loop (`src/server.rs`)
 

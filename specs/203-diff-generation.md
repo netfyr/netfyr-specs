@@ -148,6 +148,19 @@ The text format uses colored unified-diff style:
 - Scalar field changes show separate `-old` / `+new` lines (e.g., `-mtu: 1500` / `+mtu: 9000`).
 - List field changes (addresses, routes) show a field-name header followed by per-element lines prefixed with `+` (added), `-` (removed), or ` ` (unchanged context). Only changed elements are required; unchanged elements may be shown for context. Route elements use the format `destination metric N` (omitting metric when 0).
 
+### List comparison keys (`x-netfyr-comparison-keys`)
+
+When a list field's JSON schema includes `"x-netfyr-comparison-keys": ["key1", "key2"]`, list elements are matched by those keys instead of by full-value equality. Only the key fields determine whether two list elements refer to the same logical item; all other fields are ignored for matching purposes.
+
+Example: the `addresses` field in `ip.json` has `"x-netfyr-comparison-keys": ["address"]`. Two address entries `{"address": "10.0.1.50/24", "valid_lft": 3600}` and `{"address": "10.0.1.50/24", "valid_lft": 1800}` match on their comparison key (`address`) and are treated as the same element — no diff is produced even though `valid_lft` differs. Without this annotation, the diff engine would generate a spurious remove+add pair on every DHCP renewal (which changes lifetime fields but not the address itself).
+
+Implementation in `generate_diff()`:
+1. When comparing a list field, look up the field's schema to check for `x-netfyr-comparison-keys`.
+2. If present: for each element in the desired list, extract the key fields and find the matching element in the actual list by those keys. If a match exists, the element is unchanged. If no match, it is an addition. Actual-list elements with no match in desired are removals.
+3. If absent: use full-value equality as today (set comparison).
+
+The schema registry (`SchemaRegistry`) must expose `comparison_keys(entity_type, field_name) -> Option<Vec<String>>` so the diff engine can query this at comparison time.
+
 ### Edge cases
 
 - **Empty desired state with managed entities**: Only managed entities become Remove operations. Unmanaged entities are ignored.
@@ -157,6 +170,7 @@ The text format uses colored unified-diff style:
 - **Identical states**: Empty diff, all entities listed in `unchanged_entities`.
 - **Read-only fields in actual but not in desired**: Read-only fields (`carrier`, `speed`, `mac`, `driver`, `name`) are informational and not part of the desired state. They appear in query output but must never generate Modify operations or appear as field changes in any diff operation. The `generate_diff()` function must filter them out before comparing fields — they are invisible to the diff algorithm. If read-only fields are not properly excluded at this layer, they will leak through to the backend as spurious operations. The set of read-only fields is defined in each entity type's JSON schema via the `x-netfyr-writable: false` annotation — every read-only field must be present in the schema with this annotation, or `generate_diff()` will treat it as writable.
 - **Unmanaged entities**: Entities present in the system but not targeted by any policy are completely invisible to the diff — they generate no operations and do not appear in `unchanged_entities`.
+- **List fields with comparison keys**: When `x-netfyr-comparison-keys` is set on a list field, elements are matched by the specified keys only. Non-key fields (e.g., `valid_lft`, `preferred_lft` on addresses) are ignored for comparison. If no comparison keys are defined, elements are compared by full value as before.
 
 ## Depends on
 - SPEC-004 (StateSet type, State, FieldValue comparison)
@@ -291,4 +305,18 @@ Feature: Diff generation between desired and actual state
     And removals() returns 1 operation
     And modifications() returns 1 operation
     And len() returns 4
+
+  Scenario: List field with comparison keys treats matching keys as unchanged
+    Given desired ethernet/eth0 with addresses=[{"address": "10.0.1.50/24", "valid_lft": 1800}]
+    And actual ethernet/eth0 with addresses=[{"address": "10.0.1.50/24", "valid_lft": 3600}]
+    And the ip schema has x-netfyr-comparison-keys=["address"] on addresses
+    When generate_diff is called
+    Then the StateDiff is empty (address key matches, valid_lft difference is ignored)
+
+  Scenario: List field with comparison keys detects different keys as add+remove
+    Given desired ethernet/eth0 with addresses=[{"address": "10.0.1.51/24", "valid_lft": 3600}]
+    And actual ethernet/eth0 with addresses=[{"address": "10.0.1.50/24", "valid_lft": 3600}]
+    And the ip schema has x-netfyr-comparison-keys=["address"] on addresses
+    When generate_diff is called
+    Then the Modify operation has addresses with +10.0.1.51/24 and -10.0.1.50/24
 ```

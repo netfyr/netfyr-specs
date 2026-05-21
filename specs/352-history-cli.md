@@ -208,7 +208,7 @@ The history command follows the same daemon-detection pattern as `apply` and `qu
 3. If connected: delegate to Varlink (`GetHistory` or `GetJournalEntry`).
 4. If not connected: read journal files directly via `Journal::open_default()`.
 
-In daemon-free mode, the CLI reads journal files directly using the `Journal` struct from `netfyr-journal`. This works because the journal is just NDJSON files on disk.
+In daemon-free mode, the CLI reads journal files directly using the `Journal` struct from `netfyr-journal`. This works because the journal is just NDJSON files on disk. The read path must acquire a `fcntl` advisory read lock (`F_RDLCK`) on `current.ndjson` before reading, as specified in SPEC-351, to avoid observing a partially-written entry or reading mid-rotation.
 
 ### Duration parsing
 
@@ -388,9 +388,129 @@ type ApplyOutcome (
 
 ## Depends on
 
+- SPEC-010 (daemon test harness)
 - SPEC-351 (journal infrastructure -- provides `Journal`, `JournalEntry`, and file I/O)
 - SPEC-302 (CLI query -- follows the same CLI patterns: clap args, output formats, daemon detection)
 - SPEC-404 (Varlink API -- extends the existing Varlink interface with new methods)
+
+## Integration test infrastructure
+
+Daemon-mode tests use the SPEC-010 harness (`require_binaries`, `daemon_test_setup`, `setup_journal`, `start_daemon`, `stop_daemon`, `restart_daemon`, etc.) from `tests/helpers.sh`.
+
+Shell test script rules (from SPEC-001):
+- **Naming**: `352-description.sh` -- the Makefile discovers tests via `tests/[0-9]*.sh`.
+- **No skip**: if a prerequisite is missing (binary, `unshare`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
+- **Binary path**: resolved via `require_binaries` from SPEC-010 harness.
+
+#### 18. History lists journal entries (`352-history-list.sh`)
+Verifies `netfyr history` shows recorded entries with proper formatting:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply policy A (named `veth-e2e0-a`) setting mtu=1400 and address `10.99.0.1/24` on `veth-e2e0`.
+4. Apply policy B (named `veth-e2e0-b`) setting mtu=1300 on `veth-e2e0`.
+5. Run `netfyr history -n 5`.
+6. Verify the output contains 2 entries in reverse chronological order (most recent first).
+7. Verify each row shows SEQ, TIMESTAMP, TRIGGER, ENTITIES, and CHANGES columns (no OUTCOME column).
+8. Verify the CHANGES column for the second apply shows `mtu 1400→1300` (scalar change with old→new values) and the address removal by value.
+9. Verify the TIMESTAMP column uses relative format (entries are recent, so should show durations like "N min ago").
+10. Verify column widths are dynamically sized — the SEQ column should not be wider than the header when values are single-digit.
+11. Verify the TRIGGER column shows `apply (veth-e2e0-b)` for the most recent entry (policy name in parentheses).
+12. Verify the ENTITIES column shows `veth-e2e0` without a `+` or `-` prefix (entity was modified, not created or removed).
+13. Run `netfyr history --absolute-timestamps -n 5`.
+14. Verify the TIMESTAMP column shows full `YYYY-MM-DD HH:MM:SS` format instead of relative durations.
+
+#### 19. History show detail (`352-history-show.sh`)
+Verifies `netfyr history --show` displays full entry detail:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply a policy setting mtu=1400 on `veth-e2e0`.
+4. Run `netfyr history --show 1`.
+5. Verify the output shows the trigger type.
+6. Verify the output shows the diff (mtu change).
+7. Verify the output shows the outcome.
+8. Verify the "State after" section uses the same YAML format as `netfyr query`:
+   - Contains `- type: ethernet` (YAML sequence element with type field).
+   - Contains `  name: veth-e2e0`.
+   - Contains `  mtu: 1400`.
+   - Addresses (if present) are listed as a YAML block sequence (`- addr` per line), not a JSON array.
+   - Does NOT contain JSON-style inline arrays like `["..."]` or inline objects like `{"..."}`.
+
+#### 19b. History show state-after format matches query (`352-history-state-format.sh`)
+Verifies that `netfyr history --show` state-after section matches `netfyr query` YAML output:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Add address `10.99.0.1/24` to `veth-e2e0`.
+3. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+4. Apply a policy setting mtu=1400 and addresses=`["10.99.0.1/24"]` on `veth-e2e0`.
+5. Run `netfyr query -s name=veth-e2e0` and capture the YAML output.
+6. Run `netfyr history --show 1` and extract the "State after" section (everything after the `State after:` line).
+7. Verify the state-after YAML structure matches the query output: same field names, same block-style formatting for lists, same field ordering.
+8. Specifically verify addresses appear as `- 10.99.0.1/24` (block sequence), not `["10.99.0.1/24"]` (JSON array).
+
+#### 20. History JSON output (`352-history-json.sh`)
+Verifies `netfyr history -o json` produces valid JSON:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply two policies sequentially.
+4. Run `netfyr history -n 5 -o json`.
+5. Pipe the output through `jq` to validate it is a JSON array.
+6. Verify the array has 2 elements.
+7. Verify each element has `seq`, `timestamp`, `trigger`, and `outcome` fields.
+
+#### 21. History filter by entity (`352-history-filter.sh`)
+Verifies `netfyr history` filtering works:
+1. Create two veth pairs: `veth-a0`/`veth-a1` and `veth-b0`/`veth-b1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply a policy for `veth-a0` (mtu=1400).
+4. Apply a policy for `veth-b0` (mtu=1300).
+5. Run `netfyr history -s name=veth-a0`.
+6. Verify only the entry for `veth-a0` is shown.
+
+#### 26b. Daemon-startup separator in history (`352-history-separator.sh`)
+Verifies that `netfyr history` shows visual separators between daemon lifecycle sessions:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Start the daemon.
+4. Apply a policy setting mtu=1400 on `veth-e2e0`.
+5. Kill the daemon and restart it with the same policy directory.
+6. Wait for daemon socket.
+7. Apply a policy setting mtu=1300 on `veth-e2e0`.
+8. Run `netfyr history -n 10`.
+9. Verify the output contains a `──── daemon restart ────` separator line between the entries from the two daemon sessions.
+10. Verify the separator appears between the daemon-startup entry and the entry above it.
+11. Verify the TRIGGER column shows `daemon-startup` for the daemon-startup entry.
+
+#### 54. History shows DHCP address in CHANGES column (`352-history-dhcp-address.sh`)
+Verifies that `netfyr history` shows the DHCP-acquired address by value in the CHANGES column:
+1. Create veth pair `veth-dhcp0`/`veth-dhcp1`.
+2. Set up DHCP topology with dnsmasq serving `10.99.1.100-10.99.1.200` on `veth-dhcp1`.
+3. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+4. Start the daemon.
+5. Apply a DHCP policy for `veth-dhcp0`.
+6. Wait for the DHCP address to appear on `veth-dhcp0`.
+7. Run `netfyr history -n 5`.
+8. Verify the CHANGES column for the DHCP entry shows the acquired address by value (e.g., `+10.99.1.X/24`), not just a count.
+
+#### 56. History shows routes in CHANGES column (`352-history-route-in-changes.sh`)
+Verifies that route changes appear correctly in the history CHANGES column:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Start the daemon.
+4. Apply a static policy for `veth-e2e0` with routes (e.g., `10.99.0.0/24`).
+5. Run `netfyr history -n 5`.
+6. Verify the CHANGES column shows route information (e.g., `+1 route` or the route value).
+
+#### 57. History show route with gateway (`352-history-show-route-gateway.sh`)
+Verifies that `netfyr history --show` displays route changes with gateway information:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Add address `10.99.0.1/24` to `veth-e2e0` (needed for gateway reachability).
+3. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+4. Start the daemon.
+5. Apply a static policy for `veth-e2e0` with a route including a gateway (e.g., `10.99.0.0/24 via 10.99.0.254`).
+6. Run `netfyr history --show 1`.
+7. Verify the diff section shows the route with its gateway (e.g., `+10.99.0.0/24 via 10.99.0.254`).
+
+## Verification
+Run `cargo test` to verify unit tests pass. Run `make integration-test SPEC=352` to execute the history integration test scripts. All tests must pass.
 
 ## Acceptance criteria
 
@@ -723,4 +843,83 @@ Feature: History with no journal directory
     When `netfyr history` is run and no journal directory exists
     Then the output shows "No journal found at /var/lib/netfyr/journal/"
     And the exit code is 1
+
+Feature: End-to-end history list
+  Scenario: History shows recorded entries with inline values and dynamic widths
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And policy A named "veth-e2e0-a" (mtu=1400, address 10.99.0.1/24) was applied
+    And policy B named "veth-e2e0-b" (mtu=1300) was applied
+    When `netfyr history -n 5` is run
+    Then the output contains 2 entries in reverse chronological order
+    And each row shows SEQ, TIMESTAMP, TRIGGER, ENTITIES, and CHANGES (no OUTCOME column)
+    And the CHANGES column for the second apply shows "mtu 1400→1300" (old→new notation)
+    And the TIMESTAMP column shows relative durations (e.g., "N min ago")
+    And column widths are dynamically sized (no excessive padding)
+    And the TRIGGER column shows "apply (veth-e2e0-b)" for the most recent entry
+    And the ENTITIES column shows "veth-e2e0" without lifecycle prefix (modified, not created)
+
+  Scenario: Absolute timestamps override relative format
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And a policy has been applied
+    When `netfyr history --absolute-timestamps -n 5` is run
+    Then the TIMESTAMP column shows full "YYYY-MM-DD HH:MM:SS" format
+
+Feature: End-to-end history show
+  Scenario: History --show displays full entry detail
+    Given a namespace with a veth pair and a journal with one entry
+    When `netfyr history --show 1` is run
+    Then the output shows the trigger, diff, and outcome
+    And the "State after" section contains "- type: ethernet" and "  name: veth-e2e0"
+    And the "State after" section does not contain JSON-style inline arrays or objects
+
+  Scenario: History --show state-after format matches query output
+    Given a namespace with a veth pair, address 10.99.0.1/24, and a journal with one apply entry
+    When `netfyr query -s name=veth-e2e0` YAML output is captured
+    And `netfyr history --show 1` is run
+    Then the "State after" section uses the same YAML block-style format as the query output
+    And addresses appear as a YAML block sequence ("- 10.99.0.1/24"), not a JSON array
+
+Feature: End-to-end history JSON
+  Scenario: History -o json produces valid JSON
+    Given a namespace with a veth pair and two journal entries
+    When `netfyr history -n 5 -o json` is run
+    Then the output is a valid JSON array with 2 elements
+    And each element has seq, timestamp, trigger, and outcome fields
+
+Feature: End-to-end history filter
+  Scenario: History filters by entity name
+    Given a namespace with two veth pairs and one apply per pair
+    When `netfyr history -s name=veth-a0` is run
+    Then only the entry affecting veth-a0 is shown
+
+Feature: End-to-end daemon-startup separator in history
+  Scenario: History shows separator between daemon sessions
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And the daemon was started, a policy applied, then restarted
+    When `netfyr history -n 10` is run
+    Then the output contains a "──── daemon restart ────" separator line
+    And the separator appears between the daemon-startup entry and the previous session's entries
+    And the TRIGGER column shows "daemon-startup" for the daemon-startup entry
+
+Feature: End-to-end history DHCP address in CHANGES column
+  Scenario: History shows DHCP-acquired address by value
+    Given a namespace with a DHCP-configured veth pair and NETFYR_JOURNAL_DIR set
+    And the daemon is running with a DHCP policy applied
+    And the factory has acquired a lease
+    When `netfyr history -n 5` is run
+    Then the CHANGES column for the DHCP entry shows the acquired address by value (e.g., "+10.99.1.X/24")
+
+Feature: End-to-end history routes in CHANGES column
+  Scenario: History shows route changes in CHANGES column
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And a static policy with routes has been applied
+    When `netfyr history -n 5` is run
+    Then the CHANGES column shows route information
+
+Feature: End-to-end history show route with gateway
+  Scenario: History --show displays route with gateway
+    Given a namespace with a veth pair, an address, and NETFYR_JOURNAL_DIR set
+    And a static policy with a route including a gateway has been applied
+    When `netfyr history --show 1` is run
+    Then the diff section shows the route with its gateway
 ```

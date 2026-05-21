@@ -18,23 +18,25 @@ Optional: `## Verification`, `## User interaction`, `## Integration test infrast
 
 | Range | Layer | Examples |
 |-------|-------|---------|
-| 0xx | State types, YAML, schema, policy wrapping | 001-workspace-setup through 008-bare-state-shorthand |
+| 0xx | State types, YAML, schema, policy wrapping, test infrastructure | 001-workspace-setup, 010-daemon-test-harness, 002-008 |
 | 1xx | Backend (rtnetlink, DHCP) | 101-backend-trait, 102-query, 103-apply |
 | 2xx | Reconciliation (merge, conflicts, diff) | 201-203 |
 | 3xx | CLI and user features (apply, query, history, revert, journal) | 301-354 |
 | 4xx | Daemon, factories, varlink, policy store, socket auth | 401-406 |
 | 5xx | Packaging and documentation | 501-505 |
-| 6xx | End-to-end integration tests | 600 |
+| 6xx | Cross-cutting integration tests | 600 |
 
 Dependencies only point backward (lower numbers). No forward references.
 
 ## Where to put test scenarios
 
-**Individual story specs** (0xx-5xx) describe behavior and implementation. Their acceptance criteria verify the feature in isolation (unit tests, single-crate integration tests).
+**Individual story specs** (0xx-5xx) describe both behavior and integration tests for their own feature. Stories that need daemon-mode testing depend on SPEC-010 (daemon test harness) and include shell test scripts using the helpers it provides. Test scripts are named `NNN-description.sh` where `NNN` is the story's spec number.
 
-**Spec 600 (end-to-end tests)** is the comprehensive integration test suite. It exercises cross-cutting user workflows involving the daemon, CLI, reconciliation, and journal together. It has a strict **no-skip policy**: if a prerequisite is missing (`unshare`, `dnsmasq`, binaries), the test must print `FAIL: ...` to stderr and `exit 1`. Never `exit 0` on failure.
+**Spec 600 (cross-cutting tests)** is reserved for scenarios that exercise interactions between 3+ feature areas simultaneously -- for example, DHCP + static policies coexisting, or a workflow that spans apply + history + revert in a single test. Single-feature tests belong in their own story, not in 600.
 
-**Rule: tests that require the daemon, network namespaces, or multiple components interacting belong in spec 600, not in individual story specs.** Individual specs may describe the behavior scenarios, but the executable test scenarios that cannot be skipped must be in 600-end-to-end-tests.md. For example, "external route change detection" is described in spec 353 but the integration test scenario belongs in spec 600.
+**Rule: each story owns its integration tests.** If a feature requires the daemon, network namespaces, or multiple components, its test scripts still belong to that story (using the SPEC-010 harness), not in spec 600. Only genuinely cross-cutting scenarios that span multiple feature areas belong in 600. For example, "external route change detection" is both described and tested in spec 353.
+
+All integration tests follow a strict **no-skip policy**: if a prerequisite is missing (`unshare`, `dnsmasq`, binaries), the test must print `FAIL: ...` to stderr and `exit 1`. Never `exit 0` on failure.
 
 ## Crate mapping
 

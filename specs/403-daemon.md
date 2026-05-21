@@ -345,6 +345,7 @@ On `SIGTERM` (systemd stop):
 
 ## Depends on
 - SPEC-007 (Policy types and parsing)
+- SPEC-010 (daemon test harness)
 - SPEC-101 (Backend trait and registry)
 - SPEC-201 (Reconciliation engine)
 - SPEC-203 (Diff generation)
@@ -360,6 +361,49 @@ Shell test script rules (from SPEC-001):
 - **No skip**: if a prerequisite is missing (binary, `unshare`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure. Never wrap `netns_setup` or `start_dnsmasq` with `|| exit 0`.
 - **Binary path**: locate binaries via `SCRIPT_DIR/../target/debug/netfyr` and `SCRIPT_DIR/../target/debug/netfyr-daemon` (overridable with `NETFYR_BIN` and `NETFYR_DAEMON_BIN` env vars). Check with `[[ ! -x "$NETFYR_BIN" ]]` and `exit 1` if missing.
 - **Helpers**: source `tests/helpers.sh` which provides `netns_setup`, `create_veth`, `add_address`, `start_dnsmasq`, `cleanup`, and assertion functions.
+
+### Test scenarios
+
+#### 3. Replace-all semantics (`403-daemon-replace-all.sh`)
+Simulates a user changing their policy set:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Start the daemon.
+3. Apply policy A: `veth-e2e0` mtu=1400, address `10.99.0.1/24`.
+4. Verify mtu=1400 and address present.
+5. Apply policy B: `veth-e2e0` mtu=1300 (no address field).
+6. Verify mtu is now 1300.
+7. Verify the address `10.99.0.1/24` has been removed (replace-all: policy A is gone, so its address is no longer desired).
+
+#### 4. Policy persistence across daemon restart (`403-daemon-restart.sh`)
+Simulates a daemon restart (e.g., `systemctl restart netfyr`):
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Start the daemon with a persistent policy directory.
+3. Apply a static policy setting mtu=1400.
+4. Verify mtu=1400.
+5. Kill the daemon (`kill $DAEMON_PID`), wait for it to exit.
+6. Start a new daemon instance using the same policy directory and socket path.
+7. Wait for the new daemon to come up.
+8. Verify mtu is still 1400 (daemon reloaded persisted policy and re-applied).
+
+#### 5. Conflict detection (`403-daemon-conflict.sh`)
+Simulates two policies competing for the same field:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Write two policies for `veth-e2e0` at the same priority (100):
+   - Policy A: mtu=1400.
+   - Policy B: mtu=1300.
+3. Start the daemon and apply both policies.
+4. Capture the output of `netfyr apply`.
+5. Verify the output contains a conflict warning mentioning `mtu`.
+6. Verify the exit code is 1 (partial success due to conflict).
+
+#### 27. Unmanaged interfaces are untouched (`403-daemon-unmanaged.sh`)
+Verifies that interfaces not targeted by any policy are left alone:
+1. Create three veth pairs: `veth-managed0`/`veth-managed1`, `veth-other0`/`veth-other1`, `veth-dhcp0`/`veth-dhcp1`.
+2. Manually configure `veth-other0` with mtu=1400 and address `10.99.2.1/24` using `ip` commands.
+3. Start dnsmasq on `veth-dhcp1`.
+4. Apply policies only for `veth-managed0` (static) and `veth-dhcp0` (DHCP).
+5. Wait for DHCP lease.
+6. Verify `veth-other0` still has mtu=1400 and address `10.99.2.1/24` — completely untouched.
 
 ## Verification
 In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=403` to execute this story's shell integration tests. All tests must pass. This is a required verification step — the story is not complete until shell tests pass.
@@ -480,4 +524,36 @@ Feature: Integration tests for daemon (shell scripts)
     Given the daemon is running in a namespace with a policy for veth-test0 (mtu=1400)
     When `netfyr apply new-policy.yaml` is run with veth-test0 mtu=1300
     Then `ip link show veth-test0` shows mtu 1300
+
+Feature: End-to-end replace-all semantics
+  Scenario: Applying a new policy set removes the old one
+    Given a namespace with a veth pair and the daemon running
+    And policy A is applied (mtu=1400, address 10.99.0.1/24)
+    And mtu=1400 and the address are confirmed present
+    When policy B is applied (mtu=1300, no address)
+    Then mtu is 1300
+    And address 10.99.0.1/24 is no longer present on the interface
+
+Feature: End-to-end policy persistence across daemon restart
+  Scenario: Daemon restart preserves applied configuration
+    Given a namespace with a veth pair and the daemon running
+    And a static policy setting mtu=1400 is applied and verified
+    When the daemon is killed and a new instance is started with the same policy directory
+    Then mtu is still 1400 after the new daemon starts
+
+Feature: End-to-end conflict detection
+  Scenario: Conflicting policies produce a warning
+    Given a namespace with a veth pair and the daemon running
+    And two policies for the same interface at the same priority with different mtu values
+    When both policies are applied via `netfyr apply`
+    Then the output contains a conflict warning mentioning mtu
+    And the exit code is 1
+
+Feature: End-to-end unmanaged interfaces
+  Scenario: Interfaces without policies are not modified
+    Given a namespace with three veth pairs and the daemon running
+    And veth-other0 is manually configured with mtu=1400 and address 10.99.2.1/24
+    And policies exist only for veth-managed0 (static) and veth-dhcp0 (DHCP)
+    When policies are applied and the DHCP lease is acquired
+    Then veth-other0 still has mtu=1400 and address 10.99.2.1/24
 ```

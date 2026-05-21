@@ -183,6 +183,7 @@ Multiple `--selector` flags are combined with AND logic. Invalid keys are reject
 - Backend query failure: print error. Exit code 2.
 
 ## Depends on
+- SPEC-010 (daemon test harness)
 - SPEC-102 (Backend query implementation for ethernet)
 - SPEC-301 (CLI framework and main binary structure shared with apply command)
 - SPEC-404 (Varlink API for daemon mode)
@@ -195,6 +196,13 @@ Shell test script rules (from SPEC-001):
 - **No skip**: if a prerequisite is missing (binary, `unshare`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure. Never wrap `netns_setup` or `start_dnsmasq` with `|| exit 0`.
 - **Binary path**: locate binaries via `SCRIPT_DIR/../target/debug/netfyr` (overridable with `NETFYR_BIN` env var). Check with `[[ ! -x "$NETFYR_BIN" ]]` and `exit 1` if missing.
 - **Helpers**: source `tests/helpers.sh` which provides `netns_setup`, `create_veth`, `add_address`, `start_dnsmasq`, `cleanup`, and assertion functions.
+
+### Daemon-mode test scenarios
+
+Daemon-mode tests use the SPEC-010 harness (`require_binaries`, `daemon_test_setup`, `start_daemon`, etc.). Test scripts are named `302-daemon-description.sh`.
+
+#### 58. Query with selector in daemon mode (`302-daemon-query-selector.sh`)
+Verifies that `netfyr query -s name=...` works correctly when delegated to the daemon via Varlink.
 
 ## Verification
 In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=302` to execute this story's shell integration tests. All tests must pass. This is a required verification step — the story is not complete until shell tests pass.
@@ -304,4 +312,11 @@ Feature: Integration tests for CLI query (shell scripts)
     When `netfyr query -s name=veth-test0` is run
     Then the output is valid YAML
     And it contains "mtu: 1400"
+
+Feature: End-to-end query in daemon mode
+  Scenario: Query with selector delegates to daemon
+    Given the daemon is running with policies applied
+    When "netfyr query -s name=veth-test0" is run
+    Then the query is routed through Varlink to the daemon
+    And the result matches the actual interface state
 ```

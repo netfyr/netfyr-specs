@@ -105,23 +105,62 @@ changed. No new dependencies are added.
 2. **`replace_all` — completion:** After the atomic write, log counts:
    `debug!(written, removed, "policies persisted")`
 
+## Integration test infrastructure
+
+Integration tests are shell scripts in `tests/`. Each script uses
+`unshare --user --net` to create an unprivileged network namespace,
+starts the daemon as a subprocess, and verifies debug log output. No
+root required.
+
+Shell test script rules (from SPEC-001):
+- **Naming**: `405-description.sh` — the Makefile discovers tests via `tests/[0-9]*.sh`.
+- **No skip**: if a prerequisite is missing (binary, `unshare`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
+- **Binary path**: locate binaries via `SCRIPT_DIR/../target/debug/netfyr` and `SCRIPT_DIR/../target/debug/netfyr-daemon` (overridable with `NETFYR_BIN` and `NETFYR_DAEMON_BIN` env vars). Check with `[[ ! -x "$NETFYR_BIN" ]]` and `exit 1` if missing.
+- **Helpers**: source `tests/helpers.sh` which provides `netns_setup`, `create_veth`, `add_address`, `start_dnsmasq`, `cleanup`, and assertion functions. Uses SPEC-010 daemon test harness helpers (`require_binaries`, `daemon_test_setup`, `setup_journal`, `start_daemon`, `stop_daemon`).
+
+### Test scenarios
+
+#### 28. Debug logging covers key decision points (`405-debug-logging.sh`)
+Verifies that debug-level messages appear for the main event flow:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Start the daemon with `RUST_LOG=netfyr_daemon=debug`, capturing stderr to a file.
+4. Apply a policy setting mtu=1400 on `veth-e2e0`.
+5. Run `ip link set veth-e2e0 mtu 1500` externally.
+6. Sleep 1s (debounce).
+7. Grep the daemon's stderr for:
+   - `RTM_GETLINK dump` (startup cache)
+   - `netlink event parsed` (message parsing)
+   - `debounce timer fired` (debounce drain)
+   - `recording external changes` (change recording)
+   - `diff computed` (reconciliation)
+8. Verify all 5 patterns are present.
+
 ## Verification
 
 Run `cargo test -p netfyr-daemon` to verify no regressions. Debug
 messages do not need dedicated unit tests — they are observational and
-do not affect behavior. Integration verification is covered by SPEC-600
-test scenario 28 (`600-e2e-debug-logging.sh`).
+do not affect behavior. Run `make integration-test SPEC=405` to execute
+this story's shell integration test.
 
 ## Depends on
 
+- SPEC-010 (daemon test harness)
 - SPEC-353 (external change detection — netlink monitor, event loop integration)
 - SPEC-403 (daemon — event loop, reconciliation)
 - SPEC-402 (policy store)
 
 ## Acceptance criteria
-
-This story has no standalone acceptance criteria. Debug messages are
-observational and do not change behavior. Correctness is verified by:
-- `cargo test -p netfyr-daemon` (no regressions)
-- SPEC-600 test scenario 28 (`600-e2e-debug-logging.sh`) verifies that
-  debug messages appear for the key event flow
+```gherkin
+Feature: End-to-end debug logging
+  Scenario: Debug messages appear for external change flow
+    Given a namespace with a veth pair and the daemon started with RUST_LOG=netfyr_daemon=debug
+    And a policy setting mtu=1400 on veth-e2e0 has been applied
+    When `ip link set veth-e2e0 mtu 1500` is run externally
+    And 1 second passes (debounce window)
+    Then the daemon's stderr contains "RTM_GETLINK dump"
+    And the daemon's stderr contains "netlink event parsed"
+    And the daemon's stderr contains "debounce timer fired"
+    And the daemon's stderr contains "recording external changes"
+    And the daemon's stderr contains "diff computed"
+```

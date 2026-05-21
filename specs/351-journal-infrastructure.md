@@ -231,7 +231,11 @@ $NETFYR_JOURNAL_DIR/            # default: /var/lib/netfyr/journal/
 
 **Sequence numbers:** stored in `.seq` file. Read-then-increment on each append. Global across rotations — entries always have monotonically increasing IDs.
 
-**Concurrency:** in daemon mode, journal writes are serialized by the `tokio::select!` main loop. In standalone mode, use `fcntl` advisory locking on `current.ndjson` for concurrent `netfyr apply` invocations (unlikely but safe).
+**Concurrency:**
+
+- **Write–write:** in daemon mode, journal writes are serialized by the `tokio::select!` main loop. In standalone mode, use `fcntl` advisory write lock (`F_WRLCK`) on `current.ndjson` for concurrent `netfyr apply` invocations (unlikely but safe).
+- **Read–write:** readers must acquire a `fcntl` advisory read lock (`F_RDLCK`) on `current.ndjson` before calling `read_to_string()`. Without this, a concurrent write can produce an incomplete trailing NDJSON line that the reader silently drops via parse failure, causing a temporarily invisible entry. The read lock also guards against rotation, where the writer truncates `current.ndjson` after archiving — an unlocked reader could see partial or missing entries during that window.
+- **Rotation:** the writer must hold the write lock for the entire rotate operation (read, compress to archive, truncate). This ensures readers holding a read lock see a consistent file.
 
 ### Integration: standalone apply
 
@@ -314,9 +318,44 @@ Callers set the trigger variant:
 - SPEC-001 (workspace setup -- adds new crate to workspace members)
 - SPEC-002 (state types -- State, StateSet, Value, FieldValue are serialized in journal entries)
 - SPEC-004 (stateset operations -- StateSet snapshot serialization)
+- SPEC-010 (daemon test harness)
 - SPEC-203 (diff generation -- StateDiff, DiffOperation, FieldChange are serialized in journal entries)
 - SPEC-301 (CLI apply -- integration point for standalone journal writes)
 - SPEC-403 (daemon -- integration point for daemon journal writes via reconciler)
+
+## Integration test infrastructure
+
+Daemon-mode tests use the SPEC-010 harness (`require_binaries`, `daemon_test_setup`, `setup_journal`, `start_daemon`, etc.) from `tests/helpers.sh`.
+
+Shell test script rules (from SPEC-001):
+- **Naming**: `351-description.sh` -- the Makefile discovers tests via `tests/[0-9]*.sh`.
+- **No skip**: if a prerequisite is missing (binary, `unshare`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
+- **Binary path**: resolved via `require_binaries` from SPEC-010 harness.
+
+#### 16. Journal entry after apply (`351-journal-apply-entry.sh`)
+Verifies that `netfyr apply` records a journal entry:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply a static policy setting mtu=1400 on `veth-e2e0`.
+4. Verify `current.ndjson` exists in the journal directory.
+5. Parse the last line of `current.ndjson` with `jq`.
+6. Verify the entry has `trigger.type` = `"policy_apply"`.
+7. Verify the entry's diff mentions `veth-e2e0` and mtu.
+8. Verify the entry's `state_after` includes `veth-e2e0` with mtu=1400.
+9. Verify the entry's `outcome.kind` = `"applied"` with `succeeded` >= 1.
+
+#### 17. Journal sequence numbers increment (`351-journal-seq.sh`)
+Verifies sequence numbers are monotonic across multiple applies:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply policy A setting mtu=1400.
+4. Apply policy B setting mtu=1300.
+5. Read all lines from `current.ndjson`.
+6. Verify there are 2 entries with seq=1 and seq=2.
+7. Verify seq=1 timestamp is earlier than seq=2 timestamp.
+
+## Verification
+Run `cargo test` to verify unit tests pass. Run `make integration-test SPEC=351` to execute the journal integration test scripts. All tests must pass.
 
 ## Acceptance criteria
 
@@ -430,4 +469,20 @@ Feature: Serializable conversions
     Given a journal entry with trigger ExternalChange
     When the entry is serialized
     Then all field changes have outcome set to None
+
+Feature: End-to-end journal entry after apply
+  Scenario: Apply records a journal entry with correct metadata
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    When `netfyr apply policy.yaml` sets mtu=1400 on veth-e2e0
+    Then current.ndjson contains an entry with trigger "policy_apply"
+    And the entry's diff references veth-e2e0 and mtu
+    And the entry's state_after includes veth-e2e0 with mtu=1400
+    And the entry's outcome is "applied" with succeeded >= 1
+
+Feature: End-to-end journal sequence numbers
+  Scenario: Multiple applies produce incrementing sequence numbers
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    When two policies are applied sequentially
+    Then current.ndjson contains 2 entries with seq=1 and seq=2
+    And seq=1 has an earlier timestamp than seq=2
 ```

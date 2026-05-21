@@ -212,9 +212,81 @@ To record what changed externally, the daemon compares the current system state 
 
 ## Depends on
 
+- SPEC-010 (daemon test harness)
 - SPEC-351 (journal infrastructure -- provides Journal, JournalEntry, Trigger::ExternalChange, and latest_state_for)
 - SPEC-102 (rtnetlink query -- backend query used to get current state of changed interfaces)
 - SPEC-403 (daemon -- the tokio::select! event loop where the monitor branch is added)
+
+## Integration test infrastructure
+
+All integration tests use the SPEC-010 daemon test harness (`require_binaries`, `daemon_test_setup`, `setup_journal`, `start_daemon`, `stop_daemon`, `restart_daemon`, `wait_for_address`, `wait_for_no_address`, `setup_dhcp_topology`).
+
+#### 26. External change detection (`353-external-change.sh`)
+Verifies the daemon detects and journals external network changes without reverting them:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Start the daemon.
+4. Apply a policy setting mtu=1400 on `veth-e2e0`. Note journal entry count.
+5. **External MTU change**: run `ip link set veth-e2e0 mtu 1500`.
+6. Sleep 1s (wait for debounce window).
+7. Run `netfyr history -n 1 -o json` and verify the latest entry has trigger type `"external_change"`.
+8. Verify the entry's diff shows mtu changed from 1400 to 1500.
+9. Verify `ip link show veth-e2e0` still shows mtu=1500 (daemon did not re-reconcile).
+10. **External address additions**: run `ip addr add 10.99.0.1/24 dev veth-e2e0` and `ip addr add 10.99.0.2/24 dev veth-e2e0`.
+11. Sleep 1s.
+12. Verify a new journal entry with trigger `"external_change"` was recorded.
+13. Verify the entry's diff shows the address additions.
+14. Verify `ip addr show veth-e2e0` shows both 10.99.0.1/24 and 10.99.0.2/24.
+15. **External address removal**: run `ip addr del 10.99.0.1/24 dev veth-e2e0`.
+16. Sleep 1s.
+17. Verify a new journal entry with trigger `"external_change"` was recorded.
+18. Verify the entry's diff shows the address removal.
+19. Verify `ip addr show veth-e2e0` shows only 10.99.0.2/24.
+20. **External route addition**: run `ip route add 10.99.0.0/24 dev veth-e2e0`.
+21. Sleep 1s.
+22. Verify a new journal entry with trigger `"external_change"` was recorded.
+23. Verify the entry's diff shows the route addition.
+24. **External route removal**: run `ip route del 10.99.0.0/24 dev veth-e2e0`.
+25. Sleep 1s.
+26. Verify a new journal entry with trigger `"external_change"` was recorded.
+27. Verify the entry's diff shows the route removal.
+28. **Multiple routes added at once**: run `ip route add 10.99.1.0/24 dev veth-e2e0` and `ip route add 10.99.2.0/24 dev veth-e2e0`.
+29. Sleep 1s.
+30. Verify a single journal entry with trigger `"external_change"` is recorded (debounce coalesces).
+31. Verify the entry's diff shows both route additions.
+32. **Mixed address and route changes**: run `ip addr add 10.99.0.3/24 dev veth-e2e0` and `ip route add 10.99.3.0/24 dev veth-e2e0` in quick succession.
+33. Sleep 1s.
+34. Verify a journal entry with trigger `"external_change"` is recorded.
+35. Verify the entry's diff shows both the address addition and the route addition.
+36. **Mixed additions and removals**: run `ip route del 10.99.1.0/24 dev veth-e2e0` and `ip route add 10.99.4.0/24 dev veth-e2e0` in quick succession.
+37. Sleep 1s.
+38. Verify a journal entry with trigger `"external_change"` is recorded.
+39. Verify the entry's diff shows the route removal and the route addition.
+40. Verify the daemon did not re-apply the original policy state at any point during the test.
+41. **History text output shows inline values**: run `netfyr history -n 3` (text format).
+42. Verify the CHANGES column shows `mtu 1400→1500` (not `~mtu`) for the MTU change entry.
+43. Verify the CHANGES column shows actual addresses for address change entries (e.g., `+10.99.0.1/24`).
+44. Verify the TRIGGER column shows `external` for the external change entries.
+45. Verify the ENTITIES column shows `veth-e2e0` without a `+` or `-` prefix (external changes modify existing entities).
+
+#### 49. External change detection after daemon restart (`353-external-change-after-restart.sh`)
+Verifies that external change monitoring resumes correctly after a daemon restart.
+
+#### 50. External change detection for carrier state (`353-external-change-carrier.sh`)
+Verifies that the daemon detects carrier state changes as external changes.
+
+#### 51. External change detection for enabled state (`353-external-change-enabled.sh`)
+Verifies that the daemon detects interface enable/disable changes.
+
+#### 52. External change detection for routes (`353-external-change-routes.sh`)
+Verifies external route change detection in isolation (separate from the combined scenario 26).
+
+#### 53. Self-change excluded from external changes (`353-self-change-excluded.sh`)
+Verifies that changes made by netfyr itself during reconciliation are not recorded as external changes.
+
+## Verification
+
+Run `make integration-test SPEC=353` to execute all integration test scripts for this story. All tests must pass.
 
 ## Acceptance criteria
 
@@ -292,4 +364,104 @@ Feature: Netlink monitor
     Given the daemon is running with policies only for veth-e2e0
     When `ip link set veth-other0 mtu 1500` is run on an unmanaged interface
     Then no journal entry is recorded for veth-other0
+
+Feature: End-to-end external change detection
+  Scenario: Daemon detects external MTU change
+    Given a namespace with a veth pair, the daemon running, and NETFYR_JOURNAL_DIR set
+    And a policy setting mtu=1400 on veth-e2e0 has been applied
+    When `ip link set veth-e2e0 mtu 1500` is run externally
+    And 1 second passes (debounce window)
+    Then the latest journal entry has trigger "external_change"
+    And the entry's diff shows mtu: 1400 -> 1500
+    And veth-e2e0 still has mtu=1500 (daemon did not re-reconcile)
+
+  Scenario: Daemon detects external address additions
+    Given the daemon is running with veth-e2e0 managed
+    When `ip addr add 10.99.0.1/24 dev veth-e2e0` and `ip addr add 10.99.0.2/24 dev veth-e2e0` are run
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows the address additions
+    And veth-e2e0 has both 10.99.0.1/24 and 10.99.0.2/24
+
+  Scenario: Daemon detects external address removal
+    Given veth-e2e0 has addresses 10.99.0.1/24 and 10.99.0.2/24
+    When `ip addr del 10.99.0.1/24 dev veth-e2e0` is run
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows the address removal
+    And veth-e2e0 has only 10.99.0.2/24
+
+  Scenario: Daemon detects external route addition
+    Given the daemon is running with veth-e2e0 managed
+    When `ip route add 10.99.0.0/24 dev veth-e2e0` is run externally
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows the route addition
+
+  Scenario: Daemon detects external route removal
+    Given veth-e2e0 has route 10.99.0.0/24
+    When `ip route del 10.99.0.0/24 dev veth-e2e0` is run externally
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows the route removal
+
+  Scenario: Daemon detects multiple routes added at once
+    Given the daemon is running with veth-e2e0 managed
+    When `ip route add 10.99.1.0/24 dev veth-e2e0` and `ip route add 10.99.2.0/24 dev veth-e2e0` are run in quick succession
+    And 1 second passes
+    Then a single journal entry with trigger "external_change" is recorded (coalesced)
+    And the entry's diff shows both route additions
+
+  Scenario: Daemon detects mixed address and route changes
+    Given the daemon is running with veth-e2e0 managed
+    When `ip addr add 10.99.0.3/24 dev veth-e2e0` and `ip route add 10.99.3.0/24 dev veth-e2e0` are run in quick succession
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows both the address addition and the route addition
+
+  Scenario: Daemon detects mixed route additions and removals
+    Given veth-e2e0 has routes 10.99.1.0/24 and 10.99.2.0/24
+    When `ip route del 10.99.1.0/24 dev veth-e2e0` and `ip route add 10.99.4.0/24 dev veth-e2e0` are run in quick succession
+    And 1 second passes
+    Then a journal entry with trigger "external_change" is recorded
+    And the entry's diff shows the route removal and the route addition
+
+  Scenario: Daemon does not re-apply policy after external changes
+    Given a policy setting mtu=1400 was applied via the daemon
+    When mtu, addresses, and routes are changed externally across multiple steps
+    Then the daemon records each change but never re-applies the original state
+
+  Scenario: History text output shows inline values for external changes
+    Given external changes have been recorded (mtu 1400->1500, address additions)
+    When `netfyr history -n 3` is run (text format)
+    Then the CHANGES column shows "mtu 1400->1500" (not "~mtu")
+    And the CHANGES column shows actual address values (e.g., "+10.99.0.1/24")
+    And the TRIGGER column shows "external"
+    And the ENTITIES column shows "veth-e2e0" without lifecycle prefix
+
+Feature: End-to-end external change edge cases
+  Scenario: External change monitoring resumes after daemon restart
+    Given a daemon was running, applied a policy, was restarted
+    When an external change is made after the restart
+    Then the daemon detects and journals the change
+
+  Scenario: External change detection for carrier state
+    Given the daemon is running with a managed interface
+    When the carrier state changes externally
+    Then the daemon detects and journals the carrier state change
+
+  Scenario: External change detection for enabled state
+    Given the daemon is running with a managed interface
+    When the interface is disabled externally
+    Then the daemon detects and journals the enabled state change
+
+  Scenario: External change detection for routes in isolation
+    Given the daemon is running with a managed interface
+    When routes are added or removed externally
+    Then the daemon detects and journals the route changes
+
+  Scenario: Self-changes are excluded from external change detection
+    Given the daemon is running and a policy is applied
+    When netfyr itself changes the interface during reconciliation
+    Then no external_change journal entry is recorded for that change
 ```

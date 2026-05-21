@@ -221,11 +221,65 @@ This warning is printed to stderr so it doesn't interfere with JSON output parsi
 
 ## Depends on
 
+- SPEC-010 (daemon test harness)
 - SPEC-351 (journal infrastructure -- provides Journal, JournalEntry, SerializableStateSet, and Trigger::Revert)
 - SPEC-203 (diff generation -- generate_diff used to compute revert diff)
 - SPEC-103 (rtnetlink apply -- backend apply used to execute the revert)
 - SPEC-301 (CLI apply -- follows the same patterns for display, exit codes, daemon detection)
 - SPEC-404 (Varlink API -- extends with Revert method)
+
+## Integration test infrastructure
+
+All integration tests use the SPEC-010 daemon test harness (`require_binaries`, `daemon_test_setup`, `setup_journal`, `start_daemon`, `stop_daemon`, `restart_daemon`, `wait_for_address`, `wait_for_no_address`, `setup_dhcp_topology`).
+
+#### 22. Revert to previous state (`354-revert.sh`)
+Verifies `netfyr revert` restores a previous state:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply policy A setting mtu=1400 on `veth-e2e0`. Note the seq number (1).
+4. Apply policy B setting mtu=1300 on `veth-e2e0`.
+5. Verify mtu is now 1300.
+6. Run `netfyr revert 1`.
+7. Verify mtu is now 1400.
+8. Verify the revert created a new journal entry with trigger type `"revert"`.
+9. Run `netfyr history -n 1` and verify the TRIGGER column shows `revert (1)` (target seq in parentheses).
+
+#### 23. Revert dry-run (`354-revert-dry-run.sh`)
+Verifies `netfyr revert --dry-run` previews without applying:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply policy A setting mtu=1400.
+4. Apply policy B setting mtu=1300.
+5. Run `netfyr revert 1 --dry-run`.
+6. Verify the output mentions `mtu: 1300 -> 1400`.
+7. Verify mtu is still 1300 (unchanged).
+8. Verify no new journal entry was created (still only 2 entries).
+
+#### 24. Revert to nonexistent entry (`354-revert-noent.sh`)
+Verifies `netfyr revert` fails gracefully for missing entries:
+1. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+2. Run `netfyr revert 9999`.
+3. Verify the exit code is 1.
+4. Verify the output contains "not found".
+
+#### 25. Revert with address changes (`354-revert-addr.sh`)
+Verifies revert handles address restoration:
+1. Create veth pair `veth-e2e0`/`veth-e2e1`.
+2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
+3. Apply policy A with addresses=["10.99.0.1/24", "10.99.0.2/24"]. Note seq (1).
+4. Apply policy B with addresses=["10.99.0.3/24"].
+5. Verify `veth-e2e0` has only `10.99.0.3/24`.
+6. Run `netfyr revert 1`.
+7. Verify `veth-e2e0` has addresses `10.99.0.1/24` and `10.99.0.2/24`.
+8. Verify `veth-e2e0` does not have `10.99.0.3/24`.
+9. Run `netfyr history -n 1` and verify the CHANGES column shows the restored addresses by value (e.g., `+10.99.0.1/24`, `+10.99.0.2/24`) and the removal by value (`-10.99.0.3/24`).
+
+#### 59. Revert with route gateway (`354-revert-route-gateway.sh`)
+Verifies that revert correctly restores routes with gateways.
+
+## Verification
+
+Run `make integration-test SPEC=354` to execute all integration test scripts for this story. All tests must pass.
 
 ## Acceptance criteria
 
@@ -304,4 +358,46 @@ Feature: SerializableStateSet conversion
     Given a StateSet with 3 entities including addresses and routes
     When converted to SerializableStateSet, serialized to JSON, deserialized, and converted back to StateSet
     Then the resulting StateSet has the same entities with the same field values
+
+Feature: End-to-end revert
+  Scenario: Revert restores a previous network state
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And policy A (mtu=1400) was applied as seq=1
+    And policy B (mtu=1300) was applied as seq=2
+    When `netfyr revert 1` is run
+    Then veth-e2e0 has mtu=1400
+    And a new journal entry with trigger "revert" exists
+    And `netfyr history -n 1` shows TRIGGER "revert (1)"
+
+Feature: End-to-end revert dry-run
+  Scenario: Revert --dry-run previews without applying
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And policy A (mtu=1400) at seq=1 and policy B (mtu=1300) at seq=2
+    When `netfyr revert 1 --dry-run` is run
+    Then the output mentions "mtu: 1300 -> 1400"
+    And veth-e2e0 still has mtu=1300
+    And the journal still has only 2 entries
+
+Feature: End-to-end revert nonexistent entry
+  Scenario: Revert to missing entry fails with clear error
+    When `netfyr revert 9999` is run
+    Then the exit code is 1
+    And the output contains "not found"
+
+Feature: End-to-end revert with addresses
+  Scenario: Revert restores address set from a previous state
+    Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
+    And policy A (addresses 10.99.0.1/24, 10.99.0.2/24) at seq=1
+    And policy B (addresses 10.99.0.3/24) at seq=2
+    When `netfyr revert 1` is run
+    Then veth-e2e0 has addresses 10.99.0.1/24 and 10.99.0.2/24
+    And veth-e2e0 does not have address 10.99.0.3/24
+    And `netfyr history -n 1` CHANGES shows addresses by value (e.g., "+10.99.0.1/24", "-10.99.0.3/24")
+
+Feature: End-to-end route handling
+  Scenario: Revert restores routes with gateways
+    Given a policy with routes including a gateway was applied at seq=1
+    And a different policy was applied at seq=2
+    When "netfyr revert 1" is run
+    Then the original routes with gateways are restored
 ```

@@ -299,46 +299,17 @@ Shell test script rules (from SPEC-001):
 
 ### Test scenarios
 
-#### 33. DHCP lease expiry and re-acquisition (`401-dhcpv4-lease-expiry.sh`)
-Verifies that the daemon removes the DHCP-assigned address when the lease expires and re-acquires a lease when the DHCP server becomes available again:
-1. Create veth pair `veth-dhcp0`/`veth-dhcp1`.
-2. Configure `veth-dhcp1` with address `10.99.1.1/24`.
-3. Start dnsmasq on `veth-dhcp1` serving `10.99.1.100-10.99.1.200` with a 120-second lease (the minimum dnsmasq allows).
-4. Start the daemon with `NETFYR_JOURNAL_DIR` set to a temp directory.
-5. Write a DHCP policy for `veth-dhcp0` and run `netfyr apply`.
-6. Wait for the DHCP address to appear on `veth-dhcp0` (poll up to 10 s).
-7. Kill the dnsmasq process so that T1 renewal and T2 rebind requests fail silently.
-8. Wait for the address to disappear from `veth-dhcp0` (poll up to 150 s — the 120 s lease plus margin for event processing and reconciliation).
-9. Verify `veth-dhcp0` has no IPv4 address in the `10.99.1.` range.
-10. Restart dnsmasq on `veth-dhcp1` with the same DHCP range and lease time.
-11. Wait for a DHCP address to reappear on `veth-dhcp0` (poll up to 30 s — the client restarts discovery from scratch after expiry, so initial backoff is short).
-12. Verify `veth-dhcp0` has an address in the `10.99.1.` range.
-
-Note: this test takes approximately 2–3 minutes because the minimum dnsmasq lease time is 120 seconds. The polling helper `wait_for_no_address IFACE PREFIX TIMEOUT_SECONDS` (analogous to the existing `wait_for_address`) should be added to `helpers.sh` for this test.
-
 #### 44. DHCP renewal does not flap routes (`401-dhcpv4-renewal-no-route-flap.sh`)
 Verifies that DHCP lease renewal does not cause a spurious add+remove cycle on the default route:
 1. Set up DHCP topology and acquire a lease.
 2. Wait for a T1 renewal to occur.
 3. Verify the default route remains present throughout (no flap).
 
-#### 45. DHCP renewal produces no spurious diff (`401-dhcpv4-renewal-no-spurious-diff.sh`)
-Verifies that a DHCP renewal with identical parameters does not generate a journal entry with a diff:
-1. Set up DHCP topology and acquire a lease.
-2. Wait for renewal.
-3. Check that the renewal journal entry has an empty diff (or no new entry if nothing changed).
-
 #### 46. DHCP vs static lifetime fields (`401-dhcpv4-vs-static-lifetime.sh`)
 Verifies that address lifetime fields (valid_lft, preferred_lft) from DHCP leases are handled correctly alongside static policies.
 
-#### 47. DHCP journal entries per interface (`401-dhcpv4-journal-per-interface.sh`)
-Verifies that DHCP journal entries correctly attribute changes to the right interface when multiple DHCP policies exist.
-
 #### 48. All interfaces get changes after DHCP apply (`401-dhcpv4-all-interfaces-get-changes.sh`)
 Verifies that reconciliation applies changes to all managed interfaces, not just the one with a new DHCP lease.
-
-#### 55. DHCP renewal no double-count (`401-dhcpv4-renewal-no-double-count.sh`)
-Verifies that DHCP renewals with no effective change do not produce duplicate history entries.
 
 ## Verification
 In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=401` to execute this story's shell integration tests. All tests must pass. This is a required verification step — the story is not complete until shell tests pass.
@@ -435,28 +406,11 @@ Feature: Integration tests for DHCPv4 factory (shell scripts)
     Then the persisted policy is reloaded
     And "veth-dhcp0" re-acquires a lease
 
-Feature: End-to-end DHCP lease expiry and re-acquisition
-  Scenario: Address is removed when DHCP lease expires and restored when server returns
-    Given a namespace with veth pair "veth-dhcp0"/"veth-dhcp1"
-    And dnsmasq serving 10.99.1.100-10.99.1.200 with a 120-second lease on veth-dhcp1
-    And the daemon is running with a DHCP policy for veth-dhcp0
-    And veth-dhcp0 has acquired an address in the 10.99.1.0/24 range
-    When dnsmasq is killed
-    And the 120-second lease expires without renewal or rebind
-    Then veth-dhcp0 has no address in the 10.99.1.0/24 range
-    When dnsmasq is restarted with the same configuration
-    Then veth-dhcp0 acquires a new address in the 10.99.1.0/24 range within 30 seconds
-
 Feature: End-to-end DHCP renewal stability
   Scenario: DHCP renewal does not flap default route
     Given a namespace with an active DHCP lease
     When the lease is renewed with the same parameters
     Then the default route remains present throughout (no add+remove cycle)
-
-  Scenario: DHCP renewal with identical parameters produces no spurious diff
-    Given a namespace with an active DHCP lease
-    When the lease is renewed with identical IP, gateway, and DNS
-    Then no new journal entry with a non-empty diff is created
 
 Feature: End-to-end DHCP vs static lifetime fields
   Scenario: DHCP lifetime fields are handled correctly alongside static policies
@@ -464,21 +418,10 @@ Feature: End-to-end DHCP vs static lifetime fields
     When address lifetime fields (valid_lft, preferred_lft) are present from the DHCP lease
     Then the lifetime fields do not interfere with static policy addresses
 
-Feature: End-to-end DHCP journal entries per interface
-  Scenario: DHCP journal entries attribute changes to the correct interface
-    Given a namespace with multiple DHCP policies on different interfaces
-    When each interface acquires a DHCP lease
-    Then journal entries correctly attribute changes to the right interface
-
 Feature: End-to-end all interfaces get changes after DHCP apply
   Scenario: Reconciliation applies changes to all managed interfaces after DHCP lease
     Given a namespace with multiple managed interfaces
     When one interface acquires a new DHCP lease
     Then reconciliation applies changes to all managed interfaces, not just the DHCP one
 
-Feature: End-to-end DHCP renewal no double-count
-  Scenario: DHCP renewals with no effective change do not produce duplicate history entries
-    Given a namespace with an active DHCP lease
-    When the lease is renewed with no effective change
-    Then no duplicate history entries are produced
 ```

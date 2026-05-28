@@ -55,12 +55,16 @@ All integration tests follow a strict **no-skip policy**: if a prerequisite is m
 
 ## Read-only fields
 
-Ethernet entity fields marked `x-netfyr-writable: false` in the JSON schema: `mac`, `carrier`, `speed`, `driver`, `name`, `dns_servers`. These appear in query results but are excluded from diffs and cannot be set by policies.
+Fields marked `x-netfyr-writable: false` in the JSON schema. These appear in query results but are excluded from diffs and cannot be set by policies.
+
+Common (all entity types): `type`, `mac`, `carrier`, `driver`, `name`, `dns_servers`.
+Ethernet-specific: `ethernet` sub-object (contains `speed`).
+WiFi-specific: `wifi` sub-object (contains `mode`, `ssid`, `frequency`).
 
 ## Common pitfalls
 
 - Never use sysfs (`/sys/class/net/`) for namespace-aware queries -- use netlink
 - Never skip integration tests with `exit 0` when prerequisites are missing
 - External changes are recorded but never trigger re-reconciliation -- the operator decides via `netfyr apply` or `netfyr revert`
-- Remove operations on physical ethernet interfaces only deconfigure them, never delete the interface
+- Remove operations on physical interfaces only deconfigure them, never delete the interface
 - Prefer standard library over external crates; minimize transitive dependencies

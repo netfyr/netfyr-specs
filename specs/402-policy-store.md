@@ -56,12 +56,12 @@ kind: policy
 name: office-network
 factory: static
 priority: 100
-states:
-  - type: ethernet
-    name: eth0
-    mtu: 1500
-    addresses:
-      - 10.0.1.50/24
+selector:
+  name: eth0
+state:
+  mtu: 1500
+  addresses:
+    - 10.0.1.50/24
 ```
 
 ### Constructor and load
@@ -260,5 +260,5 @@ Feature: Persisted file format
     Given a PolicyStore with a static policy for eth0 with mtu=1500
     When the policy is persisted
     Then the .yaml file can be parsed by the SPEC-007 policy parser
-    And contains kind: policy, the policy name, factory, priority, and states
+    And contains kind: policy, the policy name, factory, priority, selector, and state
 ```

@@ -1,7 +1,7 @@
-# SPEC-103: rtnetlink Apply for Ethernet Interfaces
+# SPEC-103: rtnetlink Apply for Network Interfaces
 
 ## What
-Implement the `NetworkBackend::apply` method for ethernet interfaces using the `rtnetlink` crate. This translates `StateDiff` operations (Add, Modify, Remove) into netlink requests that modify the running kernel configuration. Each operation is executed individually, and the results are collected into an `ApplyReport` indicating which operations succeeded, which failed (with error details), and which were skipped.
+Implement the `NetworkBackend::apply` method for network interfaces using the `rtnetlink` crate. This translates `StateDiff` operations (Add, Modify, Remove) into netlink requests that modify the running kernel configuration. Each operation is executed individually, and the results are collected into an `ApplyReport` indicating which operations succeeded, which failed (with error details), and which were skipped.
 
 ## Why
 Applying configuration changes is the core purpose of netfyr. After the reconciliation engine computes the desired state and the diff engine determines what needs to change, the backend must execute those changes against the Linux kernel. The rtnetlink crate provides the async Rust interface to do this safely. Detailed per-operation reporting enables partial failure handling (continue-and-report mode) and gives users clear feedback about what happened.
@@ -20,7 +20,7 @@ The output shows the `ApplyReport` summary: how many operations succeeded, faile
 
 ### Operation mapping
 
-The `StateDiff` contains a list of `DiffOperation` entries. Each has an operation kind, entity type, selector, and field changes. For ethernet interfaces:
+The `StateDiff` contains a list of `DiffOperation` entries. Each has an operation kind, entity type, selector, and field changes. For network interfaces:
 
 **Add operation** (rare for physical ethernet -- mainly for setting up an unconfigured interface):
 1. Look up the interface by name using `handle.link().get().match_name(name).execute()`.
@@ -39,14 +39,14 @@ The `StateDiff` contains a list of `DiffOperation` entries. Each has an operatio
    - `addresses` (remove): For each removed address, `handle.address().del(msg).execute()`. Link-local IPv6 addresses (fe80::/10) are never removed.
    - `routes` (add): For each new route, build a `RouteMessage` via `RouteMessageBuilder` with destination, gateway, metric, output interface, and optionally mtu (via `RouteMetric::Mtu`), table (via `table_id()`), and tos (via `header.tos`). The route is added with `NLM_F_APPEND` flag (equivalent to `ip route append`) so multiple routes with the same destination/metric can coexist.
    - `routes` (remove): For each removed route, look up the route message and delete it via `handle.route().del(route_message).execute()`. Kernel-managed routes (protocol=kernel) are skipped during removal.
-3. Read-only fields (`carrier`, `speed`, `mac`, `driver`, `dns_servers`) in the diff are skipped. This is a defensive check — normally SPEC-203 excludes read-only fields from the diff.
+3. Read-only fields (`carrier`, `mac`, `driver`, `dns_servers`) and read-only sub-objects (`ethernet`, `wifi`) in the diff are skipped. This is a defensive check — normally SPEC-203 excludes read-only fields from the diff.
 
 **Remove operation** (deconfigure an interface):
 1. Look up the interface index by name.
 2. Remove all addresses: iterate current addresses, delete each.
 3. Remove all routes associated with the interface.
 4. Set link down: `handle.link().change(LinkUnspec::new_with_index(index).down().build()).execute()`
-5. Note: physical ethernet interfaces are not deleted from the system -- only deconfigured. The "remove" operation removes the netfyr-managed configuration, not the hardware.
+5. Note: physical interfaces are not deleted from the system -- only deconfigured. The "remove" operation removes the netfyr-managed configuration, not the hardware.
 
 Both address and route removal queries both IPv4 and IPv6 families.
 
@@ -98,7 +98,7 @@ In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=
 
 ## Acceptance criteria
 ```gherkin
-Feature: Apply ethernet configuration via rtnetlink
+Feature: Apply interface configuration via rtnetlink
   Scenario: Modify MTU on an existing ethernet interface
     Given an ethernet interface "eth0" with current mtu 1500
     And a StateDiff with a Modify operation setting mtu to 9000
@@ -135,7 +135,7 @@ Feature: Apply ethernet configuration via rtnetlink
     And the default route via "10.0.1.1" no longer exists
 
   Scenario: Modify operation skips read-only fields (defensive)
-    Given a StateDiff with a Modify operation on "eth0" that includes field changes for "carrier" and "speed"
+    Given a StateDiff with a Modify operation on "eth0" that includes field changes for "carrier" and "ethernet"
     When apply is called
     Then those field changes are in the skipped list with reason "read-only field"
     And the ApplyReport does not report them as failures
@@ -242,6 +242,6 @@ Feature: Integration tests for ethernet apply (shell scripts)
     Given a namespace with a veth pair "veth-test0"/"veth-test1"
     And a YAML policy setting mtu=1400 and address "10.99.0.1/24"
     When `netfyr apply policy.yaml` is run
-    And `netfyr query ethernet --selector name=veth-test0` is run
+    And `netfyr query --selector name=veth-test0` is run
     Then the query output shows mtu=1400 and address "10.99.0.1/24"
 ```

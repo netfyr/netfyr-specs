@@ -255,8 +255,8 @@ async fn run_apply_daemon(
    - If it's a file: parse the YAML file.
    - If it's a directory: recursively find all `.yaml` and `.yml` files and parse each.
 2. For each YAML document:
-   - If it has `kind: policy`: parse as a Policy definition.
-   - If it has no `kind` field (bare state): auto-wrap into a static policy with default priority (100). The policy name is derived from the filename (without extension).
+   - If it has `kind: policy`: parse as a Policy definition. A policy has `selector:` (matching criteria) and `state:` (desired configuration) as separate sections.
+   - If it has no `kind` field (bare shorthand): it has a `selector:` section and top-level state fields (e.g., `mtu`, `addresses`). Auto-wrap into a static policy with default priority (100). The policy name is derived from the filename (without extension).
 3. Multi-document YAML files (separated by `---`) produce multiple policies.
 
 ### Error handling
@@ -401,14 +401,14 @@ In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=
 ```gherkin
 Feature: netfyr apply CLI command (daemon-free mode)
   Scenario: Apply a single YAML policy file
-    Given a valid YAML file "/tmp/eth0.yaml" defining ethernet/eth0 with mtu=1500
+    Given a valid YAML file "/tmp/eth0.yaml" with selector name=eth0 and state mtu=1500
     And the system interface eth0 exists with mtu=1500
     When the user runs "netfyr apply /tmp/eth0.yaml"
     Then the output says "No changes needed. System is already in desired state."
     And the exit code is 0
 
   Scenario: Apply a YAML file with changes needed
-    Given a valid YAML file defining ethernet/eth0 with mtu=9000
+    Given a valid YAML file with selector name=eth0 and state mtu=9000
     And the system interface eth0 has mtu=1500
     When the user runs "netfyr apply /tmp/eth0.yaml"
     Then the output shows "Applied 1 change"
@@ -423,7 +423,7 @@ Feature: netfyr apply CLI command (daemon-free mode)
     And changes for both entities are applied
 
   Scenario: Bare state YAML is auto-wrapped into static policy
-    Given a YAML file with no "kind" field, containing type=ethernet, name=eth0, mtu=1500
+    Given a YAML file with no "kind" field, containing selector name=eth0 and state mtu=1500
     When the user runs "netfyr apply /tmp/eth0.yaml"
     Then the file is auto-wrapped into a static policy with default priority 100
     And the policy name is derived from the filename ("eth0")
@@ -437,7 +437,7 @@ Feature: netfyr apply CLI command (daemon-free mode)
     And the exit code is 2
 
   Scenario: Dry-run shows diff without applying
-    Given a YAML file defining ethernet/eth0 with mtu=9000
+    Given a YAML file with selector name=eth0 and state mtu=9000
     And the system has eth0 with mtu=1500
     When the user runs "netfyr apply --dry-run /tmp/eth0.yaml"
     Then the output shows the diff (mtu: 1500 -> 9000)
@@ -450,14 +450,14 @@ Feature: netfyr apply CLI command (daemon-free mode)
     And the exit code is 0
 
   Scenario: Partial failure reports mixed results
-    Given a YAML file defining changes to eth0 (exists) and eth99 (does not exist)
+    Given YAML files with selectors for eth0 (exists) and eth99 (does not exist)
     When the user runs "netfyr apply /tmp/policies/"
     Then the output shows the successful change for eth0
     And the output shows the failure for eth99
     And the exit code is 1
 
   Scenario: Total failure returns exit code 2
-    Given a YAML file defining changes only to eth99 (does not exist)
+    Given a YAML file with selector name=eth99 (does not exist)
     When the user runs "netfyr apply /tmp/eth99.yaml"
     Then the output shows the failure
     And the exit code is 2
@@ -501,7 +501,7 @@ Feature: netfyr apply CLI command (daemon-free mode)
 Feature: netfyr apply CLI command (daemon mode)
   Scenario: Apply submits policies to daemon when running
     Given the netfyr daemon is running and listening on /run/netfyr/netfyr.sock
-    And a YAML file defining ethernet/eth0 with mtu=9000
+    And a YAML file with selector name=eth0 and state mtu=9000
     When the user runs "netfyr apply /tmp/eth0.yaml"
     Then the CLI connects to the daemon via Varlink
     And submits all policies with replace-all semantics
@@ -518,14 +518,14 @@ Feature: netfyr apply CLI command (daemon mode)
 
   Scenario: Dry-run in daemon mode asks daemon for diff
     Given the netfyr daemon is running
-    And a YAML file defining ethernet/eth0 with mtu=9000
+    And a YAML file with selector name=eth0 and state mtu=9000
     When the user runs "netfyr apply --dry-run /tmp/eth0.yaml"
     Then the CLI calls DryRun on the daemon via Varlink
     And the output shows the diff without applying
 
   Scenario: Replace-all semantics in daemon mode
     Given the netfyr daemon is running with previously submitted policies for eth0 and eth1
-    And a YAML file defining only a policy for eth0
+    And a YAML file with only a policy for eth0
     When the user runs "netfyr apply /tmp/eth0.yaml"
     Then the daemon replaces its entire policy set with just the eth0 policy
     And the eth1 policy is removed
@@ -535,21 +535,21 @@ Feature: Integration tests for CLI apply (shell scripts)
   Scenario: Apply static policy in namespace
     Given a shell script running inside `unshare --user --net`
     And a veth pair "veth-test0"/"veth-test1" with default mtu 1500
-    And a YAML file defining ethernet "veth-test0" with mtu=1400
+    And a YAML file with selector name="veth-test0" and state mtu=1400
     When `netfyr apply policy.yaml` is run
     Then the exit code is 0
     And `ip link show veth-test0` shows mtu 1400
 
   Scenario: Apply with address in namespace
     Given a namespace with a veth pair "veth-test0"/"veth-test1"
-    And a YAML file defining ethernet "veth-test0" with mtu=1400 and addresses=["10.99.0.1/24"]
+    And a YAML file with selector name="veth-test0" and state mtu=1400, addresses=["10.99.0.1/24"]
     When `netfyr apply policy.yaml` is run
     Then the exit code is 0
     And `ip addr show veth-test0` includes "10.99.0.1/24"
 
   Scenario: Dry-run does not change state in namespace
     Given a namespace with a veth pair "veth-test0" at mtu 1500
-    And a YAML file defining mtu=1400
+    And a YAML file with selector name="veth-test0" and state mtu=1400
     When `netfyr apply --dry-run policy.yaml` is run
     Then `ip link show veth-test0` still shows mtu 1500
 
@@ -557,7 +557,7 @@ Feature: End-to-end static policy workflow
   Scenario: Apply static policy and verify with ip and netfyr query
     Given a namespace with a veth pair "veth-e2e0"/"veth-e2e1"
     And the daemon is running
-    And a YAML policy setting veth-e2e0 mtu=1400 and address 10.99.0.1/24
+    And a YAML policy with selector name=veth-e2e0 and state mtu=1400, address 10.99.0.1/24
     When `netfyr apply policy.yaml` is run
     Then `ip link show veth-e2e0` shows mtu 1400
     And `ip addr show veth-e2e0` shows 10.99.0.1/24
@@ -580,7 +580,7 @@ Feature: End-to-end apply directory
 Feature: End-to-end single address
   Scenario: Apply a single address and verify it is present
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy setting veth-addr0 addresses=["10.99.0.1/24"]
+    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24"]
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows 10.99.0.1/24
     And `netfyr query -s name=veth-addr0 -o json` shows addresses=["10.99.0.1/24"]
@@ -588,7 +588,7 @@ Feature: End-to-end single address
 Feature: End-to-end five addresses in order
   Scenario: Apply five addresses and verify order is preserved
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy setting veth-addr0 addresses=["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24", "10.99.0.5/24"]
+    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24", "10.99.0.5/24"]
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows all 5 addresses
     And `netfyr query -s name=veth-addr0 -o json` returns addresses in the same order as the YAML
@@ -596,7 +596,7 @@ Feature: End-to-end five addresses in order
 Feature: End-to-end twenty addresses in order
   Scenario: Apply twenty addresses and verify order is preserved
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy setting veth-addr0 addresses=["10.99.0.1/24" through "10.99.0.20/24"]
+    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24" through "10.99.0.20/24"]
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows all 20 addresses
     And `netfyr query -s name=veth-addr0 -o json` returns all 20 addresses in the same order as the YAML

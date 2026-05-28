@@ -54,24 +54,22 @@ BARE STATE FORMAT
        wrapped into a static policy with default priority 100 and a name
        derived from the filename.
 
-       All properties are written at the top level in a flat format:
-       type and selector properties (name, driver, mac, pci_path) identify
-       the target entity, and configuration properties (mtu, addresses,
-       etc.) declare its desired state.
+       The selector: sub-mapping identifies the target entity. All other
+       top-level keys (except kind) are configuration fields that declare
+       the desired state.
 
        Fields:
-           type (string, required)
-               The entity type. Currently supported: "ethernet".
-
-           Selector properties (at top level, see SELECTORS below):
-               name, driver, mac, pci_path
+           selector (mapping, required)
+               Identifies the target entity. Contains selector properties
+               (name, driver, mac, pci_path) and optionally type for
+               technology filtering. See SELECTORS below.
 
            Configuration properties (at top level, see FIELDS below):
                mtu, addresses, routes, state, etc.
 
        Example:
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            mtu: 1500
            addresses:
              - 10.0.1.50/24
@@ -95,28 +93,30 @@ POLICY FORMAT
                Numeric priority for field-level conflict resolution.
                Higher values take precedence.
 
-           selector (mapping, required for dhcpv4)
-               Identifies the target interface for DHCP. For static
-               policies, the selector is inside state/states instead.
+           selector (mapping, required)
+               Identifies the target entity. Contains selector
+               properties (name, driver, mac, pci_path) and optionally
+               type for technology filtering. See SELECTORS below.
 
            state (mapping, optional)
-               A single entity state definition in flat format (same
-               structure as bare state format). Mutually exclusive
-               with states. Used with factory: static.
+               Configuration fields for the target entity (e.g., mtu,
+               addresses, routes). Does not contain selector fields.
+               Mutually exclusive with states. Used with factory: static.
 
            states (sequence, optional)
-               A list of entity state definitions in flat format. Used
-               when a policy produces multiple entities. Mutually
-               exclusive with state. Used with factory: static.
+               A list of configuration-field mappings. Each entry
+               contains only configuration fields. Used when a policy
+               produces multiple entities. Mutually exclusive with
+               state. Used with factory: static.
 
        Example (static, single state):
            kind: policy
            name: server-network
            factory: static
            priority: 150
-           state:
-             type: ethernet
+           selector:
              name: eth0
+           state:
              mtu: 9000
              addresses:
                - 10.0.1.50/24
@@ -126,10 +126,10 @@ POLICY FORMAT
            name: server-network
            factory: static
            priority: 150
+           selector:
+             name: eth0
            states:
-             - type: ethernet
-               name: eth0
-               mtu: 9000
+             - mtu: 9000
                addresses:
                  - 10.0.1.50/24
 
@@ -146,19 +146,25 @@ MULTI-DOCUMENT FILES
        policy.
 
        Example:
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            mtu: 9000
            ---
-           type: ethernet
-           name: eth1
+           selector:
+             name: eth1
            mtu: 1500
 
 SELECTORS
        Selector fields identify which system entity a state targets.
-       They are written at the top level of a state definition,
-       alongside the type and configuration fields. All specified
-       selector fields must match (AND logic).
+       They are always written inside a selector: mapping — either
+       at the top level (bare state format) or under the policy
+       (explicit policy format). All specified selector fields must
+       match (AND logic).
+
+           type (string, optional)
+               Entity type filter (e.g., "ethernet"). Used for
+               technology filtering when the selector matches
+               multiple entity types.
 
            name (string)
                Exact interface name (e.g., "eth0").
@@ -173,15 +179,11 @@ SELECTORS
                MAC address in colon-separated hex (e.g.,
                "aa:bb:cc:dd:ee:ff"). Comparison is case-insensitive.
 
-       Note: In dhcpv4 policies, selector fields are wrapped in a
-       selector: mapping at the policy level (not inside a state
-       block), because the policy-level name field would collide
-       with the interface name selector.
-
 FIELDS
-       Configuration fields are written at the top level of a state
-       definition, alongside the type and selector properties. The
-       available fields depend on the entity type.
+       Configuration fields are written at the top level of a bare
+       state document (alongside the selector: mapping), or inside
+       the state: mapping of an explicit policy. The available fields
+       depend on the entity type.
 
        Ethernet fields:
            mtu (integer)
@@ -262,7 +264,7 @@ Feature: YAML reference man page
 
   Scenario: Bare state format is documented
     Given the man page is rendered
-    Then the BARE STATE FORMAT section describes the flat format with type, selector properties, and config fields at the top level
+    Then the BARE STATE FORMAT section describes the format with a selector: sub-mapping and config fields at the top level
     And it includes at least one example
 
   Scenario: Policy format is documented

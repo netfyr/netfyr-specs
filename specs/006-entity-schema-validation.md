@@ -29,28 +29,47 @@ Implement JSON Schema-based validation for entity types in `netfyr-state`. Schem
    - `message: String` -- human-readable error description
    - `kind: ValidationErrorKind` -- enum: `InvalidType`, `OutOfRange`, `UnknownField`, `MissingRequired`, `ReadOnlyField`, `InvalidFormat`, `ConstraintViolation`
 
-### Ethernet schema
+### Entity schemas
 
-The ethernet entity schema is composed from three JSON Schema files via a custom `x-netfyr-inherit` mechanism:
+Each device type has its own schema that inherits shared property fragments via the `x-netfyr-inherit` mechanism. Technology-specific fields live in sub-objects (e.g., `ethernet`, `wifi`).
 
-- **`ethernet.json`** — entity-specific fields (`speed`, `driver`) plus the `x-netfyr-inherit: ["ip", "link"]` directive
-- **`ip.json`** — IP configuration properties shared across interface types (`addresses`, `routes`, `dns_servers`)
-- **`link.json`** — link-level properties shared across interface types (`name`, `mac`, `carrier`, `enabled`, `mtu`)
+**Schema files:**
+- **`ethernet.json`** — `x-netfyr-inherit: ["ip", "link"]`, adds `ethernet` sub-object property
+- **`wifi.json`** — `x-netfyr-inherit: ["ip", "link"]`, adds `wifi` sub-object property
+- **`ip.json`** — shared IP properties: `addresses`, `routes`, `dns_servers`
+- **`link.json`** — shared link-level properties: `type`, `name`, `mac`, `carrier`, `enabled`, `mtu`, `driver`
 
-At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragment properties into the entity schema (collisions panic). The resulting ethernet schema has these fields:
+At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragment properties into each entity schema (collisions panic).
 
-| Field | Type | Constraints | Required | Writable | Fragment | Description |
+**Ethernet schema fields** (after inheritance resolution):
+
+| Field | Type | Constraints | Required | Writable | Source | Description |
 |---|---|---|---|---|---|---|
+| `type` | string | — | no | **read-only** | link | Technology type (e.g., "ethernet") |
 | `name` | string | — | no | **read-only** | link | Interface name |
-| `mac` | string | MAC address format (XX:XX:XX:XX:XX:XX) | no | **read-only** | link | Hardware MAC address |
+| `mac` | string | MAC format | no | **read-only** | link | Hardware MAC address |
 | `carrier` | boolean | — | no | **read-only** | link | Whether the link has carrier |
-| `enabled` | boolean | — | no | yes (keep-when-absent) | link | Whether the interface is administratively enabled |
-| `mtu` | integer | min: 68, max: 65535 | no | yes (keep-when-absent) | link | Maximum transmission unit |
-| `addresses` | array | string CIDR or map with lifetimes; no duplicates; comparison-key: `address` | no | yes | ip | IP addresses (IPv4 and IPv6) assigned to the interface |
-| `routes` | array of objects | see below | no | yes | ip | Routes via this interface |
-| `dns_servers` | array of strings | — | no | **read-only** | ip | DNS server addresses |
-| `speed` | integer | min: 0 | no | **read-only** | ethernet | Link speed in Mbps |
-| `driver` | string | — | no | **read-only** | ethernet | Kernel driver name |
+| `enabled` | boolean | — | no | yes (keep-when-absent) | link | Admin up/down |
+| `mtu` | integer | min: 68, max: 65535 | no | yes (keep-when-absent) | link | MTU |
+| `driver` | string | — | no | **read-only** | link | Kernel driver name |
+| `addresses` | array | CIDR string or map with lifetimes; no duplicates; comparison-key: `address` | no | yes | ip | IP addresses |
+| `routes` | array of objects | see below | no | yes | ip | Routes |
+| `dns_servers` | array of strings | — | no | **read-only** | ip | DNS servers |
+| `ethernet` | object | optional | no | **read-only** | ethernet | Ethernet-specific properties |
+
+**Ethernet sub-object:**
+| Field | Type | Writable | Description |
+|---|---|---|---|
+| `speed` | integer (min: 0) | **read-only** | Negotiated link speed in Mbps |
+
+**WiFi schema fields** — same inherited fields as ethernet but with `wifi` sub-object instead of `ethernet`:
+
+**WiFi sub-object:**
+| Field | Type | Writable | Description |
+|---|---|---|---|
+| `mode` | string | **read-only** | Interface mode (sta, ap, monitor, mesh) |
+| `ssid` | string | **read-only** | Connected SSID |
+| `frequency` | integer | **read-only** | Operating frequency in MHz |
 
 Address items accept two formats:
 1. **String format**: a CIDR string (e.g., `"10.0.1.50/24"`, `"fe80::1/64"`)
@@ -76,6 +95,7 @@ Schemas are embedded in the binary using `include_str!()` on JSON files stored i
 
 ```rust
 const ETHERNET_SCHEMA: &str = include_str!("schemas/ethernet.json");
+const WIFI_SCHEMA: &str = include_str!("schemas/wifi.json");
 const IP_SCHEMA: &str = include_str!("schemas/ip.json");
 const LINK_SCHEMA: &str = include_str!("schemas/link.json");
 ```
@@ -86,7 +106,7 @@ Schema validation catches configuration errors before any system changes are mad
 ## User interaction
 Users benefit from validation implicitly -- when they run `netfyr apply` or `netfyr apply --dry-run`, their YAML is validated against the schema before any system changes. Validation errors are reported with clear messages:
 ```
-Error: validation failed for ethernet/eth0:
+Error: validation failed for ethernet eth0:
   - field "mtt": unknown field (did you mean "mtu"?)
   - field "mtu": value 99999 exceeds maximum 65535
   - field "mac": read-only field cannot be set in a policy
@@ -96,9 +116,10 @@ Error: validation failed for ethernet/eth0:
 - Crate: `netfyr-state`
 - Files:
   - `src/schema.rs` -- `SchemaRegistry`, `EntitySchema`, `FieldSchemaInfo`, `ValidationErrors`, `ValidationError`, `ValidationErrorKind`, `FieldType`, `FieldConstraints`
-  - `src/schemas/ethernet.json` -- JSON Schema for the ethernet entity type (references ip and link fragments)
+  - `src/schemas/ethernet.json` -- Ethernet entity schema (inherits ip and link, adds ethernet sub-object)
+  - `src/schemas/wifi.json` -- WiFi entity schema (inherits ip and link, adds wifi sub-object)
   - `src/schemas/ip.json` -- shared IP configuration properties (addresses, routes, dns_servers)
-  - `src/schemas/link.json` -- shared link-level properties (name, mac, carrier, enabled, mtu)
+  - `src/schemas/link.json` -- shared link-level properties (type, name, mac, carrier, enabled, mtu, driver)
   - `src/lib.rs` -- update to re-export schema types
 - Dependencies (external crates):
   - `jsonschema` -- JSON Schema validation library
@@ -125,29 +146,70 @@ Example entity schema (ethernet.json):
   "additionalProperties": false,
   "x-netfyr-inherit": ["ip", "link"],
   "properties": {
-    "speed": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "Link speed in Mbps",
-      "x-netfyr-writable": false
-    },
-    "driver": {
-      "type": "string",
-      "description": "Kernel driver name",
-      "x-netfyr-writable": false
+    "ethernet": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Ethernet-specific properties",
+      "x-netfyr-writable": false,
+      "properties": {
+        "speed": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Negotiated link speed in Mbps",
+          "x-netfyr-writable": false
+        }
+      }
+    }
+  }
+}
+```
+
+Example entity schema (wifi.json):
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "wifi",
+  "description": "WiFi interface entity",
+  "type": "object",
+  "additionalProperties": false,
+  "x-netfyr-inherit": ["ip", "link"],
+  "properties": {
+    "wifi": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "WiFi-specific properties",
+      "x-netfyr-writable": false,
+      "properties": {
+        "mode": {
+          "type": "string",
+          "description": "Interface mode (sta, ap, monitor, mesh)",
+          "x-netfyr-writable": false
+        },
+        "ssid": {
+          "type": "string",
+          "description": "Connected SSID",
+          "x-netfyr-writable": false
+        },
+        "frequency": {
+          "type": "integer",
+          "description": "Operating frequency in MHz",
+          "x-netfyr-writable": false
+        }
+      }
     }
   }
 }
 ```
 
 ### Validation flow
-1. Look up schema for `entity_state.entity_type`
-2. If no schema exists, return error `UnknownEntityType`
-3. Convert `State.fields` to a JSON value
-4. Run JSON Schema validation via `jsonschema` crate
-5. Collect all validation errors
-6. If `validate_writable()`, additionally check each field against `x-netfyr-writable` metadata
-7. Run netfyr-specific validation rules beyond what JSON Schema covers:
+1. Determine the entity type: if `entity_state.entity_type` is set, use it. Otherwise, infer it from the presence of technology sub-objects in the fields (if `ethernet` key exists, validate as ethernet; if `wifi` key exists, validate as wifi; if neither, validate against common fields only).
+2. Look up schema for the determined entity type
+3. If no schema exists, return error `UnknownEntityType`
+4. Convert `State.fields` to a JSON value
+5. Run JSON Schema validation via `jsonschema` crate
+6. Collect all validation errors
+7. If `validate_writable()`, additionally check each field against `x-netfyr-writable` metadata
+8. Run netfyr-specific validation rules beyond what JSON Schema covers:
    - **Duplicate address check**: if `addresses` contains duplicate entries, report a `ConstraintViolation` for each duplicate. For string-format entries, the CIDR string is compared directly. For map-format entries, the `address` key is used for comparison (so two maps with the same `address` but different lifetimes are considered duplicates).
 
 ### Converting Value to JSON for validation
@@ -163,13 +225,23 @@ The `Value` enum must implement `Into<serde_json::Value>` for schema validation:
 
 ### Schema-to-code divergence protection
 
-The schema is the single source of truth for field names and their writable/read-only classification. To prevent silent drift between the schema and the backend query/apply code, the `SchemaRegistry` tests include pinned-set assertions:
+The schema is the single source of truth for field names and their writable/read-only classification. To prevent silent drift between the schema and the backend query/apply code, the `SchemaRegistry` tests include pinned-set assertions for each entity type:
 
-1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list (e.g., `["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "speed"]`). If a field is added or removed from the JSON schema without updating the backend, this test fails.
+**Ethernet pinned sets:**
+
+1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list: `["addresses", "carrier", "dns_servers", "driver", "enabled", "ethernet", "mac", "mtu", "name", "routes", "type"]`. If a field is added or removed from the JSON schema without updating the backend, this test fails.
 
 2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list: `["addresses", "enabled", "mtu", "routes"]`.
 
-3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list: `["carrier", "dns_servers", "driver", "mac", "name", "speed"]`.
+3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list: `["carrier", "dns_servers", "driver", "ethernet", "mac", "name", "type"]`.
+
+**WiFi pinned sets:**
+
+1. **Field set assertion**: `["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "type", "wifi"]`.
+
+2. **Writable field assertion**: `["addresses", "enabled", "mtu", "routes"]`.
+
+3. **Read-only field assertion**: `["carrier", "dns_servers", "driver", "mac", "name", "type", "wifi"]`.
 
 Each assertion message instructs the developer to update the test AND the corresponding backend code when the schema changes. This prevents a common class of bug where a schema change compiles cleanly but breaks at runtime because the query or apply layer doesn't know about the new field.
 
@@ -180,11 +252,12 @@ Each assertion message instructs the developer to update the test AND the corres
 ## Acceptance criteria
 ```gherkin
 Feature: Schema registry initialization
-  Scenario: Registry loads with embedded schemas
+  Scenario: Registry loads with both ethernet and wifi schemas
     Given a new SchemaRegistry is created
     When entity_types() is called
-    Then it includes "ethernet"
+    Then it includes "ethernet" and "wifi"
     And get_schema("ethernet") returns Some
+    And get_schema("wifi") returns Some
 
   Scenario: Unknown entity type returns None
     Given a new SchemaRegistry
@@ -193,53 +266,72 @@ Feature: Schema registry initialization
 
 Feature: Ethernet schema validation
   Scenario: Valid ethernet state passes validation
-    Given an State with entity_type "ethernet" and fields:
-      | field     | value          |
-      | mtu       | 1500           |
+    Given a State with entity_type "ethernet" and fields:
+      | field     | value            |
+      | mtu       | 1500             |
       | addresses | ["10.0.1.50/24"] |
     When validate() is called
     Then it returns Ok
 
+  Scenario: Valid ethernet state with ethernet sub-object passes validation
+    Given a State with entity_type "ethernet" and fields:
+      | field    | value          |
+      | mtu      | 1500           |
+      | ethernet | {"speed": 1000} |
+    When validate() is called
+    Then it returns Ok
+
   Scenario: MTU below minimum is rejected
-    Given an State with entity_type "ethernet" and field mtu=10
+    Given a State with entity_type "ethernet" and field mtu=10
     When validate() is called
     Then it returns ValidationErrors
     And the errors include an OutOfRange error for field "mtu"
     And the message mentions the minimum is 68
 
   Scenario: MTU above maximum is rejected
-    Given an State with entity_type "ethernet" and field mtu=99999
+    Given a State with entity_type "ethernet" and field mtu=99999
     When validate() is called
     Then it returns ValidationErrors
     And the errors include an OutOfRange error for field "mtu"
     And the message mentions the maximum is 65535
 
   Scenario: Unknown field is rejected
-    Given an State with entity_type "ethernet" and field "mtt"=1500
+    Given a State with entity_type "ethernet" and field "mtt"=1500
     When validate() is called
     Then it returns ValidationErrors
     And the errors include an UnknownField error for field "mtt"
 
   Scenario: Read-only field in writable validation
-    Given an State with entity_type "ethernet" and fields mtu=1500 and mac="aa:bb:cc:dd:ee:ff"
+    Given a State with entity_type "ethernet" and fields mtu=1500 and mac="aa:bb:cc:dd:ee:ff"
     When validate_writable() is called
     Then it returns ValidationErrors
     And the errors include a ReadOnlyField error for field "mac"
 
   Scenario: Read-only field in regular validation passes
-    Given an State with entity_type "ethernet" and fields mtu=1500 and mac="aa:bb:cc:dd:ee:ff"
+    Given a State with entity_type "ethernet" and fields mtu=1500 and mac="aa:bb:cc:dd:ee:ff"
     When validate() (not validate_writable) is called
     Then it returns Ok (read-only fields are valid in query results)
 
+  Scenario: Technology sub-object in writable validation is rejected
+    Given a State with entity_type "ethernet" and fields mtu=1500 and ethernet={"speed": 1000}
+    When validate_writable() is called
+    Then it returns ValidationErrors
+    And the errors include a ReadOnlyField error for field "ethernet"
+
+  Scenario: Technology sub-object in regular validation passes
+    Given a State with entity_type "ethernet" and fields mtu=1500 and ethernet={"speed": 1000}
+    When validate() (not validate_writable) is called
+    Then it returns Ok (technology sub-objects are read-only but valid in query results)
+
   Scenario: Route object validation
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field  | value |
       | routes | [{"destination": "0.0.0.0/0", "gateway": "10.0.1.1", "metric": 100}] |
     When validate() is called
     Then it returns Ok
 
   Scenario: Route without required destination is rejected
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field  | value |
       | routes | [{"gateway": "10.0.1.1"}] |
     When validate() is called
@@ -247,13 +339,13 @@ Feature: Ethernet schema validation
     And the errors include a MissingRequired error for "routes[0].destination"
 
   Scenario: Multiple validation errors are collected
-    Given an State with entity_type "ethernet" and fields mtu=99999 and an unknown field "foo"="bar"
+    Given a State with entity_type "ethernet" and fields mtu=99999 and an unknown field "foo"="bar"
     When validate() is called
     Then it returns ValidationErrors with at least 2 errors
     And one error is for field "mtu" and another for field "foo"
 
   Scenario: Duplicate addresses are rejected
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field     | value                              |
       | addresses | ["10.0.1.50/24", "10.0.1.50/24"]   |
     When validate() is called
@@ -262,37 +354,81 @@ Feature: Ethernet schema validation
     And the message mentions duplicate address "10.0.1.50/24"
 
   Scenario: IPv6 addresses are accepted
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field     | value              |
       | addresses | ["fe80::1/64"]     |
     When validate() is called
     Then it returns Ok
 
   Scenario: Map-format addresses with lifetimes are accepted
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field     | value                                                                  |
       | addresses | [{"address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800}] |
     When validate() is called
     Then it returns Ok
 
   Scenario: Route with extended attributes is accepted
-    Given an State with entity_type "ethernet" and fields:
+    Given a State with entity_type "ethernet" and fields:
       | field  | value                                                                                  |
       | routes | [{"destination": "10.0.0.0/8", "gateway": "10.0.1.1", "metric": 100, "mtu": 1400, "table": 100, "tos": 16}] |
     When validate() is called
     Then it returns Ok
 
+Feature: WiFi schema validation
+  Scenario: Valid wifi state passes validation
+    Given a State with entity_type "wifi" and fields:
+      | field     | value            |
+      | mtu       | 1500             |
+      | addresses | ["10.0.1.50/24"] |
+    When validate() is called
+    Then it returns Ok
+
+  Scenario: Valid wifi state with wifi sub-object passes validation
+    Given a State with entity_type "wifi" and fields:
+      | field | value                                          |
+      | mtu   | 1500                                           |
+      | wifi  | {"ssid": "home", "mode": "sta", "frequency": 5180} |
+    When validate() is called
+    Then it returns Ok
+
+  Scenario: WiFi sub-object in writable validation is rejected
+    Given a State with entity_type "wifi" and fields mtu=1500 and wifi={"ssid": "home"}
+    When validate_writable() is called
+    Then it returns ValidationErrors
+    And the errors include a ReadOnlyField error for field "wifi"
+
+  Scenario: WiFi sub-object in regular validation passes
+    Given a State with entity_type "wifi" and fields mtu=1500 and wifi={"ssid": "home"}
+    When validate() (not validate_writable) is called
+    Then it returns Ok (technology sub-objects are read-only but valid in query results)
+
 Feature: Field info queries
-  Scenario: Query field metadata
+  Scenario: Query ethernet field metadata
     Given a new SchemaRegistry
     When field_info("ethernet", "mtu") is called
     Then it returns Some with field_type integer, writable true, required false
     And constraints include min=68 and max=65535
 
-  Scenario: Query read-only field metadata
+  Scenario: Query ethernet read-only field metadata
     Given a new SchemaRegistry
     When field_info("ethernet", "carrier") is called
     Then it returns Some with field_type boolean, writable false
+
+  Scenario: Query ethernet technology sub-object metadata
+    Given a new SchemaRegistry
+    When field_info("ethernet", "ethernet") is called
+    Then it returns Some with field_type object, writable false
+
+  Scenario: Query wifi field metadata
+    Given a new SchemaRegistry
+    When field_info("wifi", "mtu") is called
+    Then it returns Some with field_type integer, writable true, required false
+    And constraints include min=68 and max=65535
+
+  Scenario: Query wifi technology sub-object metadata
+    Given a new SchemaRegistry
+    When field_info("wifi", "wifi") is called
+    Then it returns Some with field_type object, writable false
 
   Scenario: Query unknown field returns None
     Given a new SchemaRegistry
@@ -303,22 +439,38 @@ Feature: Schema-to-code divergence protection
   Scenario: Ethernet schema fields match pinned set
     Given a new SchemaRegistry
     When all field names from the ethernet schema are collected and sorted
-    Then they match the expected pinned set exactly
+    Then they match ["addresses", "carrier", "dns_servers", "driver", "enabled", "ethernet", "mac", "mtu", "name", "routes", "type"]
     And adding or removing a field from the JSON schema without updating the test causes a failure
 
   Scenario: Ethernet writable fields match pinned set
     Given a new SchemaRegistry
-    When fields with x-netfyr-writable=true are collected and sorted
-    Then they match the expected writable set exactly
+    When ethernet fields with x-netfyr-writable=true are collected and sorted
+    Then they match ["addresses", "enabled", "mtu", "routes"]
 
   Scenario: Ethernet read-only fields match pinned set
     Given a new SchemaRegistry
-    When fields with x-netfyr-writable=false are collected and sorted
-    Then they match the expected read-only set exactly
+    When ethernet fields with x-netfyr-writable=false are collected and sorted
+    Then they match ["carrier", "dns_servers", "driver", "ethernet", "mac", "name", "type"]
+
+  Scenario: WiFi schema fields match pinned set
+    Given a new SchemaRegistry
+    When all field names from the wifi schema are collected and sorted
+    Then they match ["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "type", "wifi"]
+    And adding or removing a field from the JSON schema without updating the test causes a failure
+
+  Scenario: WiFi writable fields match pinned set
+    Given a new SchemaRegistry
+    When wifi fields with x-netfyr-writable=true are collected and sorted
+    Then they match ["addresses", "enabled", "mtu", "routes"]
+
+  Scenario: WiFi read-only fields match pinned set
+    Given a new SchemaRegistry
+    When wifi fields with x-netfyr-writable=false are collected and sorted
+    Then they match ["carrier", "dns_servers", "driver", "mac", "name", "type", "wifi"]
 
 Feature: Unknown entity type handling
   Scenario: Validate state with unknown entity type
-    Given an State with entity_type "nonexistent"
+    Given a State with entity_type "nonexistent"
     When validate() is called
     Then it returns a ValidationErrors containing an error about unknown entity type
 ```

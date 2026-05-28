@@ -6,7 +6,7 @@ Define the core state types in the `netfyr-state` crate that represent the desir
 Types to implement:
 
 1. **`State`** -- The top-level type representing one network entity's configuration. Fields:
-   - `entity_type: String` -- the kind of entity (e.g., `"ethernet"`, `"bond"`, `"vlan"`)
+   - `entity_type: String` -- the detected technology type (e.g., `"ethernet"`, `"wifi"`); set by the backend during query, not by users in policy YAML
    - `selector: Selector` -- identifies which system entity this targets (defined in SPEC-003, use a placeholder for now)
    - `fields: IndexMap<String, FieldValue>` -- ordered key-value configuration fields
    - `metadata: StateMetadata` -- identity and tracking information
@@ -100,7 +100,7 @@ Until SPEC-003 is implemented, `Selector` can be a simple struct with a `name: O
 Feature: Entity state types
   Scenario: Create an State with all fields populated
     Given the netfyr-state crate is available
-    When an State is constructed with entity_type "ethernet", a selector with name "eth0", fields containing "mtu" = U64(1500) with UserConfigured provenance, metadata with labels {"role": "uplink"}, policy_ref "eth0-policy", and priority 100
+    When an State is constructed with entity_type "ethernet" (set programmatically by the backend, not from user input), a selector with name "eth0", fields containing "mtu" = U64(1500) with UserConfigured provenance, metadata with labels {"role": "uplink"}, policy_ref "eth0-policy", and priority 100
     Then the State can be cloned
     And the clone is equal to the original via PartialEq
     And Debug formatting produces a non-empty string

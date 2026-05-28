@@ -24,7 +24,7 @@ This is the complete configuration -- zero additional options. The factory acqui
 netfyr apply /etc/netfyr/policies/eth0-dhcp.yaml
 
 # Verify acquired state
-netfyr query ethernet --selector name=eth0
+netfyr query --selector name=eth0
 ```
 
 If the daemon is not running, `netfyr apply` fails with a clear error:

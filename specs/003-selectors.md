@@ -5,7 +5,7 @@ Implement the `Selector` type in `netfyr-state` that identifies which system ent
 
 Selector fields:
 - `name: Option<String>` -- exact interface/entity name (e.g., `"eth0"`, `"bond0.100"`)
-- `entity_type: Option<String>` -- entity type filter (e.g., `"ethernet"`, `"wifi"`) -- note: this is separate from `State.entity_type` and allows a selector to match across entity types if unset
+- `type_: Option<String>` -- technology type filter (e.g., `"ethernet"`, `"wifi"`); serialized as `type` in YAML (since `type` is a Rust keyword, the field is named `type_` with `#[serde(rename = "type")]`)
 - `driver: Option<String>` -- kernel driver name (e.g., `"ixgbe"`, `"mlx5_core"`)
 - `pci_path: Option<String>` -- PCI device path for stable hardware identification (e.g., `"0000:03:00.0"`)
 - `mac: Option<MacAddr>` -- MAC address (6-byte hardware address)
@@ -22,7 +22,7 @@ The `MacAddr` type should be a newtype wrapping `[u8; 6]` with:
 - `Serialize`/`Deserialize` as a string in the above format
 
 ## Why
-Selectors are how netfyr connects a declared state to a real system entity. Simple use cases (like Ana's server setup) use `name` alone. Advanced use cases require multi-field selectors for device-agnostic policies -- for example, a policy targeting "any ixgbe ethernet device" uses `driver: ixgbe` + `entity_type: ethernet` without specifying a name. The AND logic ensures specificity: when multiple fields are provided, all must match, preventing accidental over-matching. The `matches()` method is used by the reconciliation engine to resolve which system entity a state applies to, and by the StateSet to group states by entity.
+Selectors are how netfyr connects a declared state to a real system entity. Simple use cases (like Ana's server setup) use `name` alone. Advanced use cases require multi-field selectors for device-agnostic policies -- for example, a policy targeting "any ixgbe ethernet device" uses `driver: ixgbe` + `type: ethernet` without specifying a name. The AND logic ensures specificity: when multiple fields are provided, all must match, preventing accidental over-matching. The `matches()` method is used by the reconciliation engine to resolve which system entity a state applies to, and by the StateSet to group states by entity.
 
 ## User interaction
 Users specify selectors in YAML:
@@ -30,9 +30,10 @@ Users specify selectors in YAML:
 selector:
   name: eth0
 ```
-or for device-agnostic matching:
+or for device-agnostic matching with technology type:
 ```yaml
 selector:
+  type: ethernet
   driver: ixgbe
   labels:
     role: uplink
@@ -52,8 +53,8 @@ selector:
 pub struct Selector {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entity_type: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub type_: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub driver: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -79,7 +80,7 @@ return true
 ```
 
 ### key() logic
-If `name` is `Some(n)`, return `n.clone()`. Otherwise, produce a deterministic string from all set fields sorted alphabetically, e.g., `"driver=ixgbe;entity_type=ethernet;labels.role=uplink"`.
+If `name` is `Some(n)`, return `n.clone()`. Otherwise, produce a deterministic string from all set fields sorted alphabetically, e.g., `"driver=ixgbe;labels.role=uplink;type=ethernet"`.
 
 ## Depends on
 - SPEC-001
@@ -100,20 +101,20 @@ Feature: Selectors for entity matching
     Then it returns false
 
   Scenario: Multi-field AND matching succeeds
-    Given a selector with driver "ixgbe" and entity_type "ethernet"
-    And a target selector with name "eth0", driver "ixgbe", and entity_type "ethernet"
+    Given a selector with driver "ixgbe" and type "ethernet"
+    And a target selector with name "eth0", driver "ixgbe", and type "ethernet"
     When matches() is called
     Then it returns true
 
   Scenario: Multi-field AND matching fails on one mismatch
-    Given a selector with driver "ixgbe" and entity_type "wifi"
-    And a target selector with name "eth0", driver "ixgbe", and entity_type "ethernet"
+    Given a selector with driver "ixgbe" and type "wifi"
+    And a target selector with name "eth0", driver "ixgbe", and type "ethernet"
     When matches() is called
     Then it returns false
 
   Scenario: Unspecified fields match anything
     Given a selector with only driver "ixgbe" (all other fields unset)
-    And a target selector with name "eth0", driver "ixgbe", entity_type "ethernet", and pci_path "0000:03:00.0"
+    And a target selector with name "eth0", driver "ixgbe", type "ethernet", and pci_path "0000:03:00.0"
     When matches() is called
     Then it returns true
 
@@ -174,14 +175,14 @@ Feature: Selectors for entity matching
     Then it returns "eth0"
 
   Scenario: key produces deterministic identifier without name
-    Given a selector with driver "ixgbe" and entity_type "ethernet"
+    Given a selector with driver "ixgbe" and type "ethernet"
     When key() is called twice
     Then both calls return the same string
-    And the string contains both "driver=ixgbe" and "entity_type=ethernet"
+    And the string contains both "driver=ixgbe" and "type=ethernet"
 
   Scenario: Selector serializes to YAML with only set fields
     Given a selector with name "eth0" and no other fields set
     When serialized to YAML
     Then the YAML contains "name: eth0"
-    And the YAML does not contain "driver", "pci_path", "mac", or "labels"
+    And the YAML does not contain "type", "driver", "pci_path", "mac", or "labels"
 ```

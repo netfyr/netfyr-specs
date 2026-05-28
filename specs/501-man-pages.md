@@ -230,8 +230,8 @@ STATIC IP ON A SINGLE INTERFACE
        Assign a static IPv4 address, default gateway, and custom MTU to
        an interface identified by name.
 
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            mtu: 1500
            addresses:
              - 10.0.1.50/24
@@ -243,14 +243,14 @@ MULTIPLE INTERFACES IN ONE FILE
        Configure two interfaces in a single file using the multi-document
        separator "---".
 
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            mtu: 9000
            addresses:
              - 10.0.1.50/24
            ---
-           type: ethernet
-           name: eth1
+           selector:
+             name: eth1
            mtu: 1500
            addresses:
              - 192.168.1.10/24
@@ -270,8 +270,8 @@ MIXED STATIC AND DHCP
 
        File: /etc/netfyr/policies/mgmt.yaml
 
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            addresses:
              - 192.168.100.1/24
 
@@ -290,8 +290,8 @@ PRIORITY OVERRIDE
 
        File: /etc/netfyr/policies/baseline.yaml
 
-           type: ethernet
-           name: eth0
+           selector:
+             name: eth0
            mtu: 1500
 
        File: /etc/netfyr/policies/override.yaml
@@ -300,9 +300,9 @@ PRIORITY OVERRIDE
            name: jumbo-frames
            factory: static
            priority: 200
-           state:
-             type: ethernet
+           selector:
              name: eth0
+           state:
              mtu: 9000
 
        Result: eth0 gets mtu 9000 because priority 200 > 100.
@@ -311,8 +311,8 @@ SELECTING BY DRIVER
        Apply jumbo frames to all interfaces using the ixgbe driver,
        regardless of interface name.
 
-           type: ethernet
-           driver: ixgbe
+           selector:
+             driver: ixgbe
            mtu: 9000
 
 DRY-RUN WORKFLOW
@@ -357,8 +357,8 @@ EXTERNAL CHANGE DETECTION
 
            File: /etc/netfyr/policies/eth0.yaml
 
-              type: ethernet
-              name: eth0
+              selector:
+                name: eth0
               mtu: 9000
 
        2. Apply the policy and start the daemon:
@@ -377,8 +377,7 @@ EXTERNAL CHANGE DETECTION
        Important: only interfaces targeted by at least one active policy
        are monitored. If you want to track changes to an interface, you
        must have a policy for it — even a minimal one that only declares
-       the type and name. See netfyr-daemon(8) for full details on
-       limitations.
+       the selector. See netfyr-daemon(8) for full details on limitations.
 
 REVERTING TO A PREVIOUS STATE
        After investigating changes with netfyr history, revert to a known

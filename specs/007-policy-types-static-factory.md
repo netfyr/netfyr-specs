@@ -9,9 +9,9 @@ Define the policy data model and implement the static factory in the `netfyr-pol
    - `name: String` -- unique policy name (e.g., `"eth0"`, `"eth0-dhcp"`)
    - `factory_type: FactoryType` -- which factory produces the state
    - `priority: u32` -- numeric priority that propagates to all generated fields (default: 100)
-   - `state: Option<State>` -- inline state definition (used by Static factory for single-entity policies)
-   - `states: Option<Vec<State>>` -- inline state definitions (used when a policy produces multiple entities)
-   - `selector: Option<Selector>` -- target selector (used by Dhcpv4 factory to identify which interface to run DHCP on; for Static factory, the matching properties are flat inside the state/states)
+   - `selector: Selector` -- target selector that identifies which entity this policy applies to (contains matching fields such as `name`, and optionally `type` for technology filtering)
+   - `state: Option<State>` -- inline state definition (used by Static factory for single-entity policies). Contains only configuration fields (e.g., `mtu`, `addresses`) and optional technology sub-objects (e.g., `ethernet: {}`). Does NOT contain selector fields (`name`, `type`) or `entity_type`.
+   - `states: Option<Vec<State>>` -- inline state definitions (used when a policy produces multiple entities). Each state contains only configuration fields, not selector fields or `entity_type`.
 
 2. **`FactoryType`** enum -- Enumerates all factory types:
    - `Static` -- produces state from inline YAML definition
@@ -26,7 +26,7 @@ Define the policy data model and implement the static factory in the `netfyr-pol
    }
    ```
 
-4. **`StaticFactory`** -- Implements `StateFactory`. Takes the inline `state` or `states` from the `Policy` and wraps them into a `StateSet`, applying the policy's priority and setting `policy_ref` on each entity state.
+4. **`StaticFactory`** -- Implements `StateFactory`. Takes the inline `state` or `states` from the `Policy` and wraps them into a `StateSet`, applying the policy's priority, setting `policy_ref` on each entity state, and deriving the entity key from the policy's `selector`.
 
 5. **`PolicySet`** -- A collection of `Policy` values keyed by name. Methods:
    - `insert(policy: Policy)` -- add or replace a policy
@@ -50,9 +50,9 @@ kind: policy
 name: eth0-static
 factory: static
 priority: 100
-state:
-  type: ethernet
+selector:
   name: eth0
+state:
   mtu: 1500
   addresses:
     - 10.0.1.50/24
@@ -64,13 +64,13 @@ kind: policy
 name: server-network
 factory: static
 priority: 100
+selector:
+  name: eth0
 states:
-  - type: ethernet
-    name: eth0
-    mtu: 1500
-  - type: dns
-    scope: global
-    servers:
+  - mtu: 1500
+    addresses:
+      - 10.0.1.50/24
+  - dns_servers:
       - 10.0.1.2
 ```
 
@@ -96,7 +96,7 @@ The `netfyr-policy` crate provides `parse_policy_yaml(input: &str) -> Result<Vec
 The policy layer is the "how to produce state" layer. Every piece of desired state in netfyr comes from a policy factory. The static factory is the simplest and most common -- it just takes what the user wrote and produces it verbatim. The DHCPv4 factory (SPEC-401) is more dynamic but follows the same trait interface. The `PolicySet` with `produce_all_static()` is used by the CLI in daemon-free mode to produce state from static policies only. When the daemon is running, it handles all factories including DHCP. Having `FactoryType` as an enum keeps the system predictable and ensures each factory type is explicitly supported.
 
 ## User interaction
-Users write policy YAML files in `/etc/netfyr/policies/` and apply them with `netfyr apply`. The `kind: policy` wrapper gives users control over factory type, priority, and naming. For the simplest case (static state), users can skip the policy wrapper entirely (handled by SPEC-008).
+Users write policy YAML files in `/etc/netfyr/policies/` and apply them with `netfyr apply`. A policy has a `selector:` section that identifies the target entity and a `state:` section containing configuration fields. The `kind: policy` wrapper gives users control over factory type, priority, and naming. For the simplest case (static state), users can skip the policy wrapper entirely (handled by SPEC-008).
 
 ## Implementation details
 - Crate: `netfyr-policy`
@@ -192,9 +192,9 @@ Feature: Policy type definitions
       name: eth0-static
       factory: static
       priority: 150
-      state:
-        type: ethernet
+      selector:
         name: eth0
+      state:
         mtu: 1500
       """
     When parse_policy_yaml() is called
@@ -202,7 +202,8 @@ Feature: Policy type definitions
     And the policy name is "eth0-static"
     And factory_type is FactoryType::Static
     And priority is 150
-    And state is Some with entity_type "ethernet"
+    And selector has name "eth0"
+    And state is Some with field mtu=1500
 
   Scenario: Create a multi-entity static policy
     Given a YAML string:
@@ -211,17 +212,18 @@ Feature: Policy type definitions
       name: server-network
       factory: static
       priority: 100
+      selector:
+        name: eth0
       states:
-        - type: ethernet
-          name: eth0
-          mtu: 1500
-        - type: dns
-          scope: global
-          servers:
+        - mtu: 1500
+          addresses:
+            - 10.0.1.50/24
+        - dns_servers:
             - 10.0.1.2
       """
     When parse_policy_yaml() is called
     Then it returns one Policy with states containing 2 States
+    And the selector has name "eth0"
 
   Scenario: Create a DHCPv4 policy from YAML
     Given a YAML string:
@@ -236,7 +238,7 @@ Feature: Policy type definitions
     When parse_policy_yaml() is called
     Then it returns one Policy
     And factory_type is FactoryType::Dhcpv4
-    And selector is Some with name "eth0"
+    And selector has name "eth0"
     And state is None and states is None
 
   Scenario: FactoryType serialization
@@ -256,7 +258,7 @@ Feature: Policy type definitions
 
 Feature: Static factory produces StateSet
   Scenario: Static factory with single state
-    Given a Policy named "eth0" with factory_type Static, priority 200, and a state for ethernet/eth0 with mtu=1500
+    Given a Policy named "eth0" with factory_type Static, priority 200, selector {name: eth0}, and a state with mtu=1500
     When StaticFactory.produce() is called
     Then it returns a StateSet containing one State
     And the entity's priority is 200
@@ -264,7 +266,7 @@ Feature: Static factory produces StateSet
     And the mtu field has Provenance::UserConfigured with policy_ref "eth0"
 
   Scenario: Static factory with multiple states
-    Given a Policy named "server" with factory_type Static, priority 100, and states for ethernet/eth0 and dns/global
+    Given a Policy named "server" with factory_type Static, priority 100, selector {name: eth0}, and states with mtu=1500 and dns_servers=["10.0.1.2"]
     When StaticFactory.produce() is called
     Then it returns a StateSet containing two States
     And both entities have priority 100 and policy_ref "server"
@@ -289,33 +291,33 @@ Feature: PolicySet collection and produce_all_static
 
   Scenario: produce_all_static unions multiple static policy outputs
     Given a PolicySet with:
-      - Policy "eth0" (static, priority 100, ethernet/eth0 mtu=1500)
-      - Policy "dns" (static, priority 100, dns/global servers=["10.0.1.2"])
+      - Policy "eth0" (static, priority 100, selector {name: eth0}, state mtu=1500)
+      - Policy "dns" (static, priority 100, selector {scope: global}, state dns_servers=["10.0.1.2"])
     When produce_all_static() is called
-    Then it returns a StateSet with 2 entities (ethernet/eth0 and dns/global)
+    Then it returns a StateSet with 2 entities
 
   Scenario: produce_all_static skips DHCP policies
     Given a PolicySet with:
-      - Policy "eth0" (static, priority 100, ethernet/eth0 mtu=1500)
-      - Policy "eth1-dhcp" (dhcpv4, priority 100, selector name=eth1)
+      - Policy "eth0" (static, priority 100, selector {name: eth0}, state mtu=1500)
+      - Policy "eth1-dhcp" (dhcpv4, priority 100, selector {name: eth1})
     When produce_all_static() is called
-    Then it returns a StateSet with 1 entity (only ethernet/eth0)
+    Then it returns a StateSet with 1 entity (only from the eth0 policy)
     And the DHCP policy is not processed
 
   Scenario: produce_all_static detects conflicts
     Given a PolicySet with:
-      - Policy "a" (static, priority 100, ethernet/eth0 mtu=1500)
-      - Policy "b" (static, priority 100, ethernet/eth0 mtu=9000)
+      - Policy "a" (static, priority 100, selector {name: eth0}, state mtu=1500)
+      - Policy "b" (static, priority 100, selector {name: eth0}, state mtu=9000)
     When produce_all_static() is called
     Then it returns Err(FactoryError::ConflictError)
-    And the error identifies the conflicting field "mtu" on ethernet/eth0
+    And the error identifies the conflicting field "mtu" on eth0
 
   Scenario: produce_all_static resolves by priority
     Given a PolicySet with:
-      - Policy "base" (static, priority 100, ethernet/eth0 mtu=1500)
-      - Policy "override" (static, priority 200, ethernet/eth0 mtu=9000)
+      - Policy "base" (static, priority 100, selector {name: eth0}, state mtu=1500)
+      - Policy "override" (static, priority 200, selector {name: eth0}, state mtu=9000)
     When produce_all_static() is called
-    Then it returns Ok with ethernet/eth0 mtu=9000
+    Then it returns Ok with eth0 mtu=9000
     And the mtu field's provenance references policy "override"
 
 Feature: Multi-document policy YAML parsing

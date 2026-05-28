@@ -3,21 +3,36 @@
 ## What
 When loading YAML files in the policy layer, if a document has no `kind:` field (or `kind: state`), automatically wrap it into a static policy with default priority (100). The policy name is derived from the source filename (without extension). Emit an info-level log message indicating the implicit wrapping so the behavior is transparent to the user.
 
+### Bare shorthand format
+
+A bare state document uses `selector:` as a sub-mapping at the top level. All other top-level keys (except `kind`) are state fields:
+
+```yaml
+selector:
+  name: eth0
+mtu: 1500
+addresses:
+  - 10.0.1.50/24
+```
+
+The `selector:` sub-mapping is required and identifies the target entity. The `type` field is NOT expected at the top level -- it is an optional field inside `selector:` for technology filtering (e.g., `selector: {name: eth0, type: ethernet}`).
+
 ### Wrapping rules
 
-1. **No `kind:` field** -- The document is a bare state (e.g., `type: ethernet`, `name: eth0`, `mtu: 1500`). It is parsed as an `State` using the SPEC-005 parser, then wrapped into a `Policy` with:
+1. **No `kind:` field** -- The document is a bare state. The `selector:` sub-mapping is extracted as the `Selector`, and all remaining top-level keys become state fields. It is wrapped into a `Policy` with:
    - `name`: derived from the filename (e.g., `eth0.yaml` -> `"eth0"`, `bond0-vlan100.yml` -> `"bond0-vlan100"`)
    - `factory_type`: `FactoryType::Static`
    - `priority`: 100 (default)
-   - `state`: the parsed `State`
+   - `selector`: parsed from the `selector:` sub-mapping
+   - `state`: built from the remaining top-level keys (configuration fields only)
 
-2. **`kind: state`** -- Same behavior as no `kind:` field (explicit state marker is equivalent to bare state for policy wrapping purposes).
+2. **`kind: state`** -- Same behavior as no `kind:` field (explicit state marker is equivalent to bare state for policy wrapping purposes). Must also include a `selector:` sub-mapping.
 
 3. **`kind: policy`** -- Not handled by this spec; passed through to the normal policy parser (SPEC-007).
 
-4. **Multi-document files with bare states** -- If a file contains multiple bare state documents (separated by `---`), each is wrapped into its own policy. The policy name for each is derived from the filename with a numeric suffix: `"filename-1"`, `"filename-2"`, etc. If the file contains a single document, no suffix is added.
+4. **Multi-document files with bare states** -- If a file contains multiple bare state documents (separated by `---`), each is wrapped into its own policy. Each document must have its own `selector:` sub-mapping. The policy name for each is derived from the filename with a numeric suffix: `"filename-1"`, `"filename-2"`, etc. If the file contains a single document, no suffix is added.
 
-5. **Mixed files** -- A file may contain a mix of `kind: policy` documents and bare state documents. Each is handled according to its `kind` (or lack thereof).
+5. **Mixed files** -- A file may contain a mix of `kind: policy` documents and bare state documents. Each is handled according to its `kind` (or lack thereof). Bare states use `selector:` at the top level with state fields alongside; explicit policies use `selector:` and `state:` as separate sections under `kind: policy`.
 
 ### Logging
 
@@ -31,7 +46,7 @@ Wrapping bare state from eth0.yaml as static policy "eth0" with priority 100
 This behavior is implemented in the policy loader (`netfyr-policy/src/loader.rs`), which is the unified entry point for loading policy files. It:
 1. Reads a YAML file
 2. For each document, checks for `kind:`
-3. Bare states -> wraps into Policy (this spec)
+3. Bare states -> extracts `selector:` sub-mapping as the Selector, remaining keys become state fields, wraps into Policy (this spec)
 4. `kind: policy` -> parses as Policy (SPEC-007)
 5. Other `kind` values -> returns an error
 6. Returns `Vec<Policy>`
@@ -45,8 +60,8 @@ The bare state shorthand is netfyr's primary usability feature for server admini
 Users write bare state files:
 ```yaml
 # /etc/netfyr/policies/eth0.yaml
-type: ethernet
-name: eth0
+selector:
+  name: eth0
 mtu: 1500
 addresses:
   - 10.0.1.50/24
@@ -65,9 +80,9 @@ kind: policy
 name: eth0
 factory: static
 priority: 100
-state:
-  type: ethernet
+selector:
   name: eth0
+state:
   mtu: 1500
   addresses:
     - 10.0.1.50/24
@@ -112,8 +127,18 @@ fn load_policy_file(path: &Path) -> Result<Vec<Policy>> {
 
         match kind {
             None | Some("state") => {
-                // Bare state -> auto-wrap
-                let entity = parse_raw_to_entity_state(raw)?;
+                // Bare state -> extract selector and state fields
+                let mut mapping = raw.as_mapping().cloned().unwrap_or_default();
+                mapping.remove(&"kind".into()); // remove kind if present
+
+                // Extract selector sub-mapping
+                let selector_value = mapping.remove(&"selector".into())
+                    .ok_or_else(|| anyhow!("Bare state missing 'selector:' in {}", path.display()))?;
+                let selector: Selector = serde_yaml::from_value(selector_value)?;
+
+                // Remaining keys are state fields
+                let state: State = serde_yaml::from_value(serde_yaml::Value::Mapping(mapping))?;
+
                 let name = if doc_index == 1 && is_single_doc {
                     base_name.clone()
                 } else {
@@ -125,7 +150,8 @@ fn load_policy_file(path: &Path) -> Result<Vec<Policy>> {
                     name,
                     factory_type: FactoryType::Static,
                     priority: 100,
-                    state: Some(entity),
+                    selector,
+                    state: Some(state),
                     states: None,
                 });
             }
@@ -174,8 +200,8 @@ Feature: Bare state auto-wrapping into static policy
   Scenario: Single bare state file is wrapped into a policy
     Given a file "/tmp/policies/eth0.yaml" containing:
       """
-      type: ethernet
-      name: eth0
+      selector:
+        name: eth0
       mtu: 1500
       """
     When load_policy_file() is called on the file
@@ -183,34 +209,37 @@ Feature: Bare state auto-wrapping into static policy
     And the policy name is "eth0"
     And factory_type is FactoryType::Static
     And priority is 100
-    And state has entity_type "ethernet" with field mtu=1500
+    And selector has name "eth0"
+    And state has field mtu=1500
 
   Scenario: Explicit kind: state is treated same as bare state
     Given a file "/tmp/policies/eth0.yaml" containing:
       """
       kind: state
-      type: ethernet
-      name: eth0
+      selector:
+        name: eth0
       mtu: 1500
       """
     When load_policy_file() is called on the file
     Then it returns one Policy with the same structure as a bare state wrapping
+    And selector has name "eth0"
+    And state has field mtu=1500
 
   Scenario: Multi-document bare state file produces numbered policies
     Given a file "/tmp/policies/interfaces.yaml" containing:
       """
-      type: ethernet
-      name: eth0
+      selector:
+        name: eth0
       mtu: 1500
       ---
-      type: ethernet
-      name: eth1
+      selector:
+        name: eth1
       mtu: 9000
       """
     When load_policy_file() is called on the file
     Then it returns two Policies
-    And the first policy name is "interfaces-1"
-    And the second policy name is "interfaces-2"
+    And the first policy name is "interfaces-1" with selector name "eth0"
+    And the second policy name is "interfaces-2" with selector name "eth1"
 
   Scenario: kind: policy documents are not wrapped
     Given a file "/tmp/policies/custom.yaml" containing:
@@ -219,31 +248,32 @@ Feature: Bare state auto-wrapping into static policy
       name: custom-policy
       factory: static
       priority: 200
-      state:
-        type: ethernet
+      selector:
         name: eth0
+      state:
         mtu: 9000
       """
     When load_policy_file() is called on the file
     Then it returns one Policy
     And the policy name is "custom-policy" (not derived from filename)
     And priority is 200 (not the default 100)
+    And selector has name "eth0"
 
   Scenario: Mixed file with bare state and explicit policy
     Given a file "/tmp/policies/mixed.yaml" containing:
       """
-      type: dns
-      scope: global
-      servers:
+      selector:
+        scope: global
+      dns_servers:
         - 10.0.1.2
       ---
       kind: policy
       name: eth0-override
       factory: static
       priority: 200
-      state:
-        type: ethernet
+      selector:
         name: eth0
+      state:
         mtu: 9000
       """
     When load_policy_file() is called on the file
@@ -265,8 +295,8 @@ Feature: Bare state auto-wrapping into static policy
 
   Scenario: Load all policies from a directory
     Given a directory "/tmp/policies/" containing:
-      - eth0.yaml (bare state for ethernet/eth0)
-      - dns.yaml (bare state for dns/global)
+      - eth0.yaml (bare state with selector {name: eth0})
+      - dns.yaml (bare state with selector {scope: global})
       - custom.yaml (kind: policy, name: "custom")
     When load_policy_dir() is called on the directory
     Then the resulting PolicySet contains 3 policies

@@ -94,7 +94,8 @@ CONFLICTS:
 - **More than two policies conflicting**: All policies at the highest priority with differing values are listed in the conflict report. All their values are excluded.
 - **Conflict at lower priority tier**: If policies at priority 200 agree on a value, but policies at priority 100 conflict on the same field, there is no conflict -- the priority 200 value wins.
 - **All policies agree**: Even if 5 policies provide the same field at the same priority, if the value is identical across all of them, there is no conflict.
-- **Conflict on complex field types**: List fields (e.g., `addresses`) and map fields (e.g., `routes`) use deep equality comparison. `["10.0.1.50/24", "10.0.1.51/24"]` and `["10.0.1.51/24", "10.0.1.50/24"]` are compared as sets (order-independent) for list fields to avoid false conflicts.
+- **Conflict on complex field types**: List fields (e.g., `ipv4.addresses`) and map fields (e.g., `ipv4.routes`) use deep equality comparison. `["10.0.1.50/24", "10.0.1.51/24"]` and `["10.0.1.51/24", "10.0.1.50/24"]` are compared as sets (order-independent) for list fields to avoid false conflicts.
+- **Conflicts within protocol sub-objects**: When the merge engine recurses into `ipv4` or `ipv6` sub-objects (see SPEC-201), conflicts are detected at the sub-field level. The conflict's `field_name` uses a dotted path (e.g., `ipv4.addresses`, `ipv6.routes`) so that users can identify exactly which sub-field is in conflict, rather than seeing the entire `ipv4` or `ipv6` map reported as a single conflicting blob.
 
 ## Depends on
 - SPEC-201 (Reconciliation merge algorithm that conflict detection is embedded in)
@@ -125,11 +126,11 @@ Feature: Conflict detection during reconciliation merge
     And the effective state has mtu=9000
 
   Scenario: Conflict on one field does not affect other fields
-    Given policy "team-a" with priority 100 provides ethernet/eth0 with mtu=9000, addresses=["10.0.1.50/24"]
+    Given policy "team-a" with priority 100 provides ethernet/eth0 with mtu=9000, ipv4={addresses: ["10.0.1.50/24"]}
     And policy "team-b" with priority 100 provides ethernet/eth0 with mtu=1500
     When reconciliation is run
     Then a conflict is reported for mtu
-    And the effective state for ethernet/eth0 has addresses=["10.0.1.50/24"] (no conflict on this field)
+    And the effective state for ethernet/eth0 has ipv4={addresses: ["10.0.1.50/24"]} (no conflict on this field)
     And the effective state for ethernet/eth0 does NOT include mtu
 
   Scenario: Three-way conflict at same priority
@@ -150,18 +151,18 @@ Feature: Conflict detection during reconciliation merge
     And the effective state has mtu=4500
 
   Scenario: Conflicts on list fields use set comparison
-    Given policy "a" with priority 100 provides ethernet/eth0 with addresses=["10.0.1.50/24", "10.0.1.51/24"]
-    And policy "b" with priority 100 provides ethernet/eth0 with addresses=["10.0.1.51/24", "10.0.1.50/24"]
+    Given policy "a" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.1.50/24", "10.0.1.51/24"]}
+    And policy "b" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.1.51/24", "10.0.1.50/24"]}
     When reconciliation is run
     Then no conflict is reported (same values, different order)
-    And the effective state has addresses containing both "10.0.1.50/24" and "10.0.1.51/24"
+    And the effective state has ipv4.addresses containing both "10.0.1.50/24" and "10.0.1.51/24"
 
   Scenario: Conflict on list fields with genuinely different values
-    Given policy "a" with priority 100 provides ethernet/eth0 with addresses=["10.0.1.50/24"]
-    And policy "b" with priority 100 provides ethernet/eth0 with addresses=["10.0.2.50/24"]
+    Given policy "a" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.1.50/24"]}
+    And policy "b" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.2.50/24"]}
     When reconciliation is run
-    Then a conflict is reported for addresses
-    And the effective state does NOT include addresses
+    Then a conflict is reported for ipv4.addresses
+    And the effective state does NOT include ipv4.addresses
 
   Scenario: Multiple conflicts on different entities
     Given policy "a" with priority 100 provides ethernet/eth0 with mtu=9000 and ethernet/eth1 with mtu=9000
@@ -176,11 +177,19 @@ Feature: Conflict detection during reconciliation merge
     Then the output includes the entity, field name, conflicting policy names, and their values for each conflict
 
   Scenario: ConflictReport by_entity groups correctly
-    Given a ConflictReport with conflicts on ethernet/eth0 (mtu and addresses) and ethernet/eth1 (mtu)
+    Given a ConflictReport with conflicts on ethernet/eth0 (mtu and ipv4.addresses) and ethernet/eth1 (mtu)
     When by_entity() is called
     Then the result has 2 keys: ethernet/eth0 and ethernet/eth1
     And ethernet/eth0 has 2 conflicts
     And ethernet/eth1 has 1 conflict
+
+  Scenario: Conflict within ipv4 sub-object reports dotted field path
+    Given policy "static" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.1.50/24"], routes: [{destination: "0.0.0.0/0", gateway: "10.0.1.1"}]}
+    And policy "other" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.2.50/24"]}
+    When reconciliation is run
+    Then a Conflict is reported for entity ethernet/eth0, field "ipv4.addresses", priority 100
+    And no conflict is reported for ipv4.routes (only one provider)
+    And the effective state includes ipv4.routes from "static" but excludes ipv4.addresses
 
   Scenario: No conflicts produces empty ConflictReport
     Given policies that do not conflict on any field

@@ -4,7 +4,7 @@
 Implement the core reconciliation engine in the `netfyr-reconcile` crate. The engine takes a `Vec<(PolicyId, StateSet)>` representing the state produced by all active policies, groups fields by entity (identified by entity type + selector), and merges fields from all policies using per-field priority. For each field on each entity, the value from the highest-priority policy wins. The result is the effective `StateSet` -- the single, merged desired state of the entire system.
 
 ## Why
-Multiple policies can target the same entity. For example, a base policy might set MTU on `eth0` while a DHCP policy provides addresses and routes. The reconciliation engine is the central component that resolves which values take effect. Per-field priority (as opposed to per-entity or per-policy) gives maximum flexibility: different policies can contribute different fields to the same entity without conflict, and higher-priority policies can override specific fields from lower-priority ones. This is a core design decision of netfyr's architecture.
+Multiple policies can target the same entity. For example, a base policy might set MTU on `eth0` while a DHCP policy provides `ipv4.addresses` and `ipv4.routes`. The reconciliation engine is the central component that resolves which values take effect. Per-field priority (as opposed to per-entity or per-policy) gives maximum flexibility: different policies can contribute different fields to the same entity without conflict, and higher-priority policies can override specific fields from lower-priority ones. This is a core design decision of netfyr's architecture.
 
 ## User interaction
 Users do not invoke reconciliation directly. It runs automatically during:
@@ -66,6 +66,8 @@ fn merge(inputs: Vec<PolicyInput>) -> ReconciliationResult:
     4. Return ReconciliationResult with effective state, field sources, and conflicts.
 ```
 
+**Recursive merge for protocol sub-objects**: When a field value is a `Value::Map` and the field is one of the protocol sub-objects (`ipv4`, `ipv6`), the merge engine does not treat the map as an opaque blob. Instead, it recurses into the map and performs per-sub-field priority resolution. This means different policies can contribute different sub-fields (e.g., Policy A provides `ipv4.routes` while Policy B provides `ipv4.addresses`), and the highest-priority provider wins for each sub-field independently. The `field_sources` map records sub-field provenance using dotted paths (e.g., `ipv4.addresses`, `ipv4.routes`).
+
 ### Priority semantics
 
 - Priority is a `u32` value. Higher numbers mean higher priority.
@@ -97,19 +99,19 @@ The `field_sources` map records which policy provided each winning field value. 
 Feature: Reconciliation per-field priority merge
   Scenario: Single policy produces effective state unchanged
     Given a single policy "eth0-config" with priority 100
-    And it produces a StateSet with entity ethernet/eth0 with fields mtu=1500, addresses=["10.0.1.50/24"]
+    And it produces a StateSet with entity ethernet/eth0 with fields mtu=1500, ipv4={addresses: ["10.0.1.50/24"]}
     When reconciliation is run
-    Then the effective StateSet contains ethernet/eth0 with mtu=1500 and addresses=["10.0.1.50/24"]
+    Then the effective StateSet contains ethernet/eth0 with mtu=1500 and ipv4={addresses: ["10.0.1.50/24"]}
     And field_sources maps (ethernet/eth0, mtu) to "eth0-config"
-    And field_sources maps (ethernet/eth0, addresses) to "eth0-config"
+    And field_sources maps (ethernet/eth0, ipv4.addresses) to "eth0-config"
 
   Scenario: Two policies contribute different fields to the same entity
     Given policy "eth0-base" with priority 100 provides ethernet/eth0 with mtu=1500
-    And policy "eth0-dhcp" with priority 100 provides ethernet/eth0 with addresses=["10.0.1.50/24"]
+    And policy "eth0-dhcp" with priority 100 provides ethernet/eth0 with ipv4={addresses: ["10.0.1.50/24"]}
     When reconciliation is run
-    Then the effective state for ethernet/eth0 has both mtu=1500 and addresses=["10.0.1.50/24"]
+    Then the effective state for ethernet/eth0 has both mtu=1500 and ipv4={addresses: ["10.0.1.50/24"]}
     And field_sources maps (ethernet/eth0, mtu) to "eth0-base"
-    And field_sources maps (ethernet/eth0, addresses) to "eth0-dhcp"
+    And field_sources maps (ethernet/eth0, ipv4.addresses) to "eth0-dhcp"
 
   Scenario: Higher priority policy overrides a field from lower priority
     Given policy "eth0-base" with priority 100 provides ethernet/eth0 with mtu=1500
@@ -119,18 +121,18 @@ Feature: Reconciliation per-field priority merge
     And field_sources maps (ethernet/eth0, mtu) to "eth0-override"
 
   Scenario: Higher priority overrides only conflicting fields, not all fields
-    Given policy "eth0-base" with priority 100 provides ethernet/eth0 with mtu=1500 and addresses=["10.0.1.50/24"]
+    Given policy "eth0-base" with priority 100 provides ethernet/eth0 with mtu=1500 and ipv4={addresses: ["10.0.1.50/24"]}
     And policy "eth0-override" with priority 200 provides ethernet/eth0 with mtu=9000
     When reconciliation is run
-    Then the effective state has mtu=9000 (from override) and addresses=["10.0.1.50/24"] (from base)
+    Then the effective state has mtu=9000 (from override) and ipv4={addresses: ["10.0.1.50/24"]} (from base)
 
   Scenario: Three policies with cascading priorities
-    Given policy "default" with priority 50 provides ethernet/eth0 with mtu=1500, addresses=["10.0.0.1/24"]
+    Given policy "default" with priority 50 provides ethernet/eth0 with mtu=1500, ipv4={addresses: ["10.0.0.1/24"]}
     And policy "team" with priority 100 provides ethernet/eth0 with mtu=9000
-    And policy "emergency" with priority 200 provides ethernet/eth0 with addresses=["192.168.1.1/24"]
+    And policy "emergency" with priority 200 provides ethernet/eth0 with ipv4={addresses: ["192.168.1.1/24"]}
     When reconciliation is run
     Then the effective state has mtu=9000 (from team, priority 100 > 50)
-    And addresses=["192.168.1.1/24"] (from emergency, priority 200 > 50)
+    And ipv4.addresses=["192.168.1.1/24"] (from emergency, priority 200 > 50)
 
   Scenario: Policies targeting different entities do not interact
     Given policy "eth0-config" provides ethernet/eth0 with mtu=1500
@@ -156,17 +158,25 @@ Feature: Reconciliation per-field priority merge
 
   Scenario: Policy with multiple entities
     Given policy "network-config" with priority 100 provides:
-      | entity         | fields                              |
-      | ethernet/eth0  | mtu=1500, addresses=["10.0.1.50/24"] |
-      | ethernet/eth1  | mtu=9000                             |
-      | dns/global     | servers=["10.0.1.2"]                 |
+      | entity         | fields                                          |
+      | ethernet/eth0  | mtu=1500, ipv4={addresses: ["10.0.1.50/24"]}     |
+      | ethernet/eth1  | mtu=9000                                         |
+      | dns/global     | servers=["10.0.1.2"]                             |
     When reconciliation is run
     Then the effective StateSet contains all 3 entities with their respective fields
 
   Scenario: Lower priority policy fields are included when not overridden
-    Given policy "base" with priority 50 provides ethernet/eth0 with mtu=1500, addresses=["10.0.1.50/24"], routes=[default via 10.0.1.1]
+    Given policy "base" with priority 50 provides ethernet/eth0 with mtu=1500, ipv4={addresses: ["10.0.1.50/24"], routes: [{destination: "0.0.0.0/0", gateway: "10.0.1.1"}]}
     And policy "overlay" with priority 100 provides ethernet/eth0 with mtu=9000
     When reconciliation is run
-    Then the effective state has mtu=9000 (overridden), addresses=["10.0.1.50/24"] (from base), routes=[default via 10.0.1.1] (from base)
-    And field_sources maps mtu to "overlay" and addresses and routes to "base"
+    Then the effective state has mtu=9000 (overridden), ipv4.addresses=["10.0.1.50/24"] (from base), ipv4.routes=[default via 10.0.1.1] (from base)
+    And field_sources maps mtu to "overlay" and ipv4.addresses and ipv4.routes to "base"
+
+  Scenario: Per-sub-field priority merge within ipv4 sub-object
+    Given policy A at priority 100 providing ipv4={addresses: ["10.0.1.50/24"], routes: [{destination: "0.0.0.0/0", gateway: "10.0.1.1"}]}
+    And policy B at priority 200 providing ipv4={addresses: ["10.0.2.50/24"]}
+    When merge is called
+    Then the effective ipv4.addresses comes from policy B (priority 200)
+    And the effective ipv4.routes comes from policy A (only provider)
+    And field_sources records ipv4.addresses -> B and ipv4.routes -> A
 ```

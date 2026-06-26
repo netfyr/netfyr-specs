@@ -17,8 +17,12 @@ The YAML format for **policy input** separates selector and state into distinct 
      name: eth0
    state:
      mtu: 1500
-     addresses:
-       - 10.0.1.50/24
+     ipv4:
+       addresses:
+         - 10.0.1.50/24
+     ipv6:
+       addresses:
+         - 2001:db8::50/64
    ```
 
 2. **Bare state shorthand** -- A YAML document with no `kind:` field. The `selector:` is at the top level, and everything else is state:
@@ -26,8 +30,12 @@ The YAML format for **policy input** separates selector and state into distinct 
    selector:
      name: eth0
    mtu: 1500
-   addresses:
-     - 10.0.1.50/24
+   ipv4:
+     addresses:
+       - 10.0.1.50/24
+   ipv6:
+     addresses:
+       - 2001:db8::50/64
    ```
 
 3. **Explicit state format** -- A YAML document with `kind: state`. Contains the same structure as bare state but explicitly marked:
@@ -49,8 +57,21 @@ name: eth0
 mac: aa:bb:cc:dd:ee:ff
 driver: e1000
 mtu: 1500
-addresses:
-  - 10.0.1.50/24
+ipv4:
+  addresses:
+    - 10.0.1.50/24
+  routes:
+    - destination: 0.0.0.0/0
+      gateway: 10.0.1.1
+      metric: 100
+  dns_servers:
+    - 10.0.1.2
+ipv6:
+  link_local: eui64
+  dad_transmits: 1
+  addresses:
+    - fe80::aabb:ccff:fedd:eeff/64
+  dns_servers: []
 ethernet:
   speed: 1000
 ```
@@ -79,12 +100,12 @@ The `Value` enum maps to YAML as follows:
 - `Value::String` -> YAML string
 - `Value::U64` / `Value::I64` -> YAML integer
 - `Value::Bool` -> YAML boolean
-- `Value::IpAddr` -> YAML string (e.g., `"10.0.1.1"`)
-- `Value::IpNetwork` -> YAML string (e.g., `"10.0.1.0/24"`)
+- `Value::IpAddr` -> YAML string (e.g., `"10.0.1.1"` or `"2001:db8::1"`)
+- `Value::IpNetwork` -> YAML string (e.g., `"10.0.1.0/24"` or `"2001:db8::/32"`)
 - `Value::List` -> YAML sequence
 - `Value::Map` -> YAML mapping
 
-Since YAML does not distinguish between IP addresses and strings, deserialization uses heuristics: a string value is first attempted as `Ipv4Network` (IPv4 CIDR), then as `Ipv4Addr`, and falls back to `String`. IPv6 addresses are not supported and are treated as plain strings. Numeric values are parsed as `U64` if non-negative, `I64` if negative. Booleans map directly. When schema validation is available (SPEC-006), the schema provides type hints to disambiguate.
+Since YAML does not distinguish between IP addresses and strings, deserialization uses heuristics: a string value is first attempted as `IpNetwork` (IPv4 or IPv6 CIDR), then as `IpAddr` (IPv4 or IPv6), and falls back to `String`. Numeric values are parsed as `U64` if non-negative, `I64` if negative. Booleans map directly. When schema validation is available (SPEC-006), the schema provides type hints to disambiguate.
 
 ### Address list ordering
 
@@ -170,7 +191,7 @@ When deserializing a YAML value into `Value` without schema context:
 1. YAML boolean -> `Value::Bool`
 2. YAML integer >= 0 -> `Value::U64`
 3. YAML integer < 0 -> `Value::I64`
-4. YAML string -> try parse as `Ipv4Network`, then `Ipv4Addr`, then keep as `Value::String` (IPv6 strings are not recognized and remain `Value::String`)
+4. YAML string -> try parse as `IpNetwork` (IPv4 or IPv6 CIDR), then `IpAddr` (IPv4 or IPv6), then keep as `Value::String`
 5. YAML sequence -> `Value::List` (recurse for each element; order is preserved)
 6. YAML mapping -> `Value::Map` (recurse for each value)
 
@@ -217,21 +238,26 @@ fn serialize_state(state: &State) -> serde_yaml::Value {
 ## Acceptance criteria
 ```gherkin
 Feature: YAML deserialization of states (policy input format)
-  Scenario: Parse bare state with selector sub-mapping
+  Scenario: Parse bare state with selector sub-mapping and ipv4/ipv6 sub-objects
     Given a YAML string:
       """
       selector:
         name: eth0
       mtu: 1500
-      addresses:
-        - 10.0.1.50/24
+      ipv4:
+        addresses:
+          - 10.0.1.50/24
+      ipv6:
+        addresses:
+          - 2001:db8::50/64
       """
     When parse_yaml() is called
     Then it returns one State
     And entity_type is empty (not set in policy input -- determined later by backend)
     And selector.name is Some("eth0")
     And fields contains "mtu" with Value::U64(1500)
-    And fields contains "addresses" with Value::List containing one IpNetwork value
+    And fields contains "ipv4" with Value::Map containing "addresses" as a List with one IPv4 IpNetwork value
+    And fields contains "ipv6" with Value::Map containing "addresses" as a List with one IPv6 IpNetwork value
 
   Scenario: Parse bare state with driver selector
     Given a YAML string:
@@ -275,19 +301,21 @@ Feature: YAML deserialization of states (policy input format)
     And the first has selector.name "eth0" and mtu 1500
     And the second has selector.name "eth1" and mtu 9000
 
-  Scenario: Parse route objects in fields
+  Scenario: Parse route objects within ipv4 sub-object
     Given a YAML string:
       """
       selector:
         name: eth0
-      routes:
-        - destination: 0.0.0.0/0
-          gateway: 10.0.1.1
-          metric: 100
+      ipv4:
+        routes:
+          - destination: 0.0.0.0/0
+            gateway: 10.0.1.1
+            metric: 100
       """
     When parse_yaml() is called
-    Then fields contains "routes" as a Value::List
-    And the first element is a Value::Map with keys "destination", "gateway", "metric"
+    Then fields contains "ipv4" as a Value::Map
+    And ipv4 contains "routes" as a Value::List
+    And the first route element is a Value::Map with keys "destination", "gateway", "metric"
 
   Scenario: Selector properties are in the selector sub-mapping, not in fields
     Given a YAML string:
@@ -303,15 +331,30 @@ Feature: YAML deserialization of states (policy input format)
     And fields does NOT contain "name", "driver", or "selector"
     And fields contains only "mtu"
 
-  Scenario: String values that look like IPs are parsed as IpAddr
+  Scenario: String values that look like IPv4 addresses are parsed as IpAddr
     Given a YAML field value "10.0.1.1"
     When deserialized as a Value
-    Then it becomes Value::IpAddr(10.0.1.1)
+    Then it becomes Value::IpAddr(IpAddr::V4(10.0.1.1))
 
-  Scenario: String values that look like CIDR are parsed as IpNetwork
+  Scenario: String values that look like IPv6 addresses are parsed as IpAddr
+    Given a YAML field value "2001:db8::1"
+    When deserialized as a Value
+    Then it becomes Value::IpAddr(IpAddr::V6(2001:db8::1))
+
+  Scenario: String values that look like IPv4 CIDR are parsed as IpNetwork
     Given a YAML field value "10.0.1.0/24"
     When deserialized as a Value
-    Then it becomes Value::IpNetwork(10.0.1.0/24)
+    Then it becomes Value::IpNetwork(IpNetwork::V4(10.0.1.0/24))
+
+  Scenario: String values that look like IPv6 CIDR are parsed as IpNetwork
+    Given a YAML field value "2001:db8::/32"
+    When deserialized as a Value
+    Then it becomes Value::IpNetwork(IpNetwork::V6(2001:db8::/32))
+
+  Scenario: Link-local IPv6 CIDR is parsed as IpNetwork
+    Given a YAML field value "fe80::1/64"
+    When deserialized as a Value
+    Then it becomes Value::IpNetwork(IpNetwork::V6(fe80::1/64))
 
   Scenario: Plain strings remain as strings
     Given a YAML field value "802.3ad"
@@ -329,12 +372,13 @@ Feature: YAML deserialization of states (policy input format)
     Then it becomes Value::I64(-1)
 
 Feature: YAML serialization of states (query output format)
-  Scenario: Serialize State to flat query output format
-    Given a State with entity_type "ethernet", selector name "eth0", and field mtu=1500
+  Scenario: Serialize State to flat query output format with ipv4/ipv6 sub-objects
+    Given a State with entity_type "ethernet", selector name "eth0", field mtu=1500, and ipv4={addresses: ["10.0.1.50/24"]}
     When serialized to YAML (query output format)
     Then the output contains "type: ethernet" (from entity_type)
     And the output contains "name: eth0" at the top level (flattened from selector)
     And the output contains "mtu: 1500" at the top level
+    And the output contains an "ipv4:" sub-object with "addresses:" list
     And the output does not contain "kind:"
     And the output does not contain "selector:" or "fields:" sub-mappings
 
@@ -359,6 +403,9 @@ Feature: Directory loading
         selector:
           name: eth0
         mtu: 1500
+        ipv4:
+          addresses:
+            - 10.0.1.50/24
         """
       - dns.yaml (one dns state with selector)
       - bond.yml (one bond state with selector)

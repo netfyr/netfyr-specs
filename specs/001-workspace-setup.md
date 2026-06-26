@@ -13,7 +13,7 @@ Set up the Rust workspace with a root `Cargo.toml` and ten crates:
 - `netfyr-test-utils` (library) -- shared test helpers (`NetnsGuard`, `DnsmasqGuard`, veth pair creation)
 - `xtask` (binary, not shipped) -- development automation (man page generation via `clap_mangen`)
 
-The first eight crates live under `crates/`. `xtask` lives at the workspace root following the standard Rust xtask pattern. Library crates contain a `Cargo.toml` and `src/lib.rs`. Binary crates contain a `Cargo.toml` and `src/main.rs`.
+The first 8 crates live under `crates/`. `xtask` lives at the workspace root following the standard Rust xtask pattern. Library crates contain a `Cargo.toml` and `src/lib.rs`. Binary crates contain a `Cargo.toml` and `src/main.rs`.
 
 Integration tests live in `tests/` as shell scripts (see "Integration test infrastructure" below).
 

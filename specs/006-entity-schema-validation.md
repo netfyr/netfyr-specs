@@ -34,9 +34,10 @@ Implement JSON Schema-based validation for entity types in `netfyr-state`. Schem
 Each device type has its own schema that inherits shared property fragments via the `x-netfyr-inherit` mechanism. Technology-specific fields live in sub-objects (e.g., `ethernet`, `wifi`).
 
 **Schema files:**
-- **`ethernet.json`** — `x-netfyr-inherit: ["ip", "link"]`, adds `ethernet` sub-object property
-- **`wifi.json`** — `x-netfyr-inherit: ["ip", "link"]`, adds `wifi` sub-object property
-- **`ip.json`** — shared IP properties: `addresses`, `routes`, `dns_servers`
+- **`ethernet.json`** — `x-netfyr-inherit: ["ipv4", "ipv6", "link"]`, adds `ethernet` sub-object property
+- **`wifi.json`** — `x-netfyr-inherit: ["ipv4", "ipv6", "link"]`, adds `wifi` sub-object property
+- **`ipv4.json`** — IPv4 configuration sub-object: `addresses`, `routes`, `dns_servers`
+- **`ipv6.json`** — IPv6 configuration sub-object: `addresses`, `routes`, `dns_servers`, `dns_search`, `nat64_prefix`, `link_local`, `dad_transmits`
 - **`link.json`** — shared link-level properties: `type`, `name`, `mac`, `carrier`, `enabled`, `mtu`, `driver`
 
 At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragment properties into each entity schema (collisions panic).
@@ -52,15 +53,32 @@ At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragm
 | `enabled` | boolean | — | no | yes (keep-when-absent) | link | Admin up/down |
 | `mtu` | integer | min: 68, max: 65535 | no | yes (keep-when-absent) | link | MTU |
 | `driver` | string | — | no | **read-only** | link | Kernel driver name |
-| `addresses` | array | CIDR string or map with lifetimes; no duplicates; comparison-key: `address` | no | yes | ip | IP addresses |
-| `routes` | array of objects | see below | no | yes | ip | Routes |
-| `dns_servers` | array of strings | — | no | **read-only** | ip | DNS servers |
+| `ipv4` | object | see below | no | yes (keep-when-absent) | ipv4 | IPv4 configuration |
+| `ipv6` | object | see below | no | yes (keep-when-absent) | ipv6 | IPv6 configuration |
 | `ethernet` | object | optional | no | **read-only** | ethernet | Ethernet-specific properties |
 
 **Ethernet sub-object:**
 | Field | Type | Writable | Description |
 |---|---|---|---|
 | `speed` | integer (min: 0) | **read-only** | Negotiated link speed in Mbps |
+
+**IPv4 sub-object fields:**
+| Field | Type | Constraints | Writable | Description |
+|---|---|---|---|---|
+| `addresses` | array | CIDR string or map with lifetimes; no duplicates; comparison-key: `address` | yes | IPv4 addresses |
+| `routes` | array of objects | see route schema below | yes | IPv4 routes |
+| `dns_servers` | array of strings | — | **read-only** | IPv4 DNS servers |
+
+**IPv6 sub-object fields:**
+| Field | Type | Constraints | Writable | Description |
+|---|---|---|---|---|
+| `addresses` | array | CIDR string or map with lifetimes and optional dad_state; no duplicates; comparison-key: `address` | yes | IPv6 addresses |
+| `routes` | array of objects | see route schema below | yes | IPv6 routes |
+| `dns_servers` | array of strings | — | **read-only** | IPv6 DNS servers (from RDNSS or DHCPv6) |
+| `dns_search` | array of strings | — | **read-only** | DNS search domains (from DNSSL or DHCPv6) |
+| `nat64_prefix` | string | CIDR format | **read-only** | NAT64 prefix (from PREF64 RA option) |
+| `link_local` | string | enum: `"eui64"`, `"none"` | yes (keep-when-absent) | Link-local address generation method (default: `"eui64"`) |
+| `dad_transmits` | integer | min: 0 | yes (keep-when-absent) | Number of DAD NS probes (0 = disable DAD; default: kernel default, typically 1) |
 
 **WiFi schema fields** — same inherited fields as ethernet but with `wifi` sub-object instead of `ethernet`:
 
@@ -71,11 +89,12 @@ At startup, `SchemaRegistry::new()` resolves `x-netfyr-inherit` by merging fragm
 | `ssid` | string | **read-only** | Connected SSID |
 | `frequency` | integer | **read-only** | Operating frequency in MHz |
 
-Address items accept two formats:
-1. **String format**: a CIDR string (e.g., `"10.0.1.50/24"`, `"fe80::1/64"`)
-2. **Map format**: an object with a required `address` key (CIDR string) and optional `valid_lft` and `preferred_lft` keys (integer, seconds):
+Address items (within both `ipv4.addresses` and `ipv6.addresses`) accept two formats:
+1. **String format**: a CIDR string (e.g., `"10.0.1.50/24"` for IPv4, `"2001:db8::1/64"` for IPv6)
+2. **Map format**: an object with a required `address` key (CIDR string) and optional `valid_lft` and `preferred_lft` keys (integer, seconds). IPv6 address maps may also include a read-only `dad_state` key (string: `"tentative"`, `"preferred"`, `"deprecated"`, `"dadfailed"`):
    ```json
    { "address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800 }
+   { "address": "2001:db8::1/64", "valid_lft": 86400, "preferred_lft": 14400, "dad_state": "preferred" }
    ```
 
 Route object schema:
@@ -96,7 +115,8 @@ Schemas are embedded in the binary using `include_str!()` on JSON files stored i
 ```rust
 const ETHERNET_SCHEMA: &str = include_str!("schemas/ethernet.json");
 const WIFI_SCHEMA: &str = include_str!("schemas/wifi.json");
-const IP_SCHEMA: &str = include_str!("schemas/ip.json");
+const IPV4_SCHEMA: &str = include_str!("schemas/ipv4.json");
+const IPV6_SCHEMA: &str = include_str!("schemas/ipv6.json");
 const LINK_SCHEMA: &str = include_str!("schemas/link.json");
 ```
 
@@ -116,9 +136,10 @@ Error: validation failed for ethernet eth0:
 - Crate: `netfyr-state`
 - Files:
   - `src/schema.rs` -- `SchemaRegistry`, `EntitySchema`, `FieldSchemaInfo`, `ValidationErrors`, `ValidationError`, `ValidationErrorKind`, `FieldType`, `FieldConstraints`
-  - `src/schemas/ethernet.json` -- Ethernet entity schema (inherits ip and link, adds ethernet sub-object)
-  - `src/schemas/wifi.json` -- WiFi entity schema (inherits ip and link, adds wifi sub-object)
-  - `src/schemas/ip.json` -- shared IP configuration properties (addresses, routes, dns_servers)
+  - `src/schemas/ethernet.json` -- Ethernet entity schema (inherits ipv4, ipv6, and link; adds ethernet sub-object)
+  - `src/schemas/wifi.json` -- WiFi entity schema (inherits ipv4, ipv6, and link; adds wifi sub-object)
+  - `src/schemas/ipv4.json` -- IPv4 configuration sub-object (addresses, routes, dns_servers)
+  - `src/schemas/ipv6.json` -- IPv6 configuration sub-object (addresses, routes, dns_servers, dns_search, nat64_prefix, link_local, dad_transmits)
   - `src/schemas/link.json` -- shared link-level properties (type, name, mac, carrier, enabled, mtu, driver)
   - `src/lib.rs` -- update to re-export schema types
 - Dependencies (external crates):
@@ -144,7 +165,7 @@ Example entity schema (ethernet.json):
   "description": "Ethernet interface entity",
   "type": "object",
   "additionalProperties": false,
-  "x-netfyr-inherit": ["ip", "link"],
+  "x-netfyr-inherit": ["ipv4", "ipv6", "link"],
   "properties": {
     "ethernet": {
       "type": "object",
@@ -172,7 +193,7 @@ Example entity schema (wifi.json):
   "description": "WiFi interface entity",
   "type": "object",
   "additionalProperties": false,
-  "x-netfyr-inherit": ["ip", "link"],
+  "x-netfyr-inherit": ["ipv4", "ipv6", "link"],
   "properties": {
     "wifi": {
       "type": "object",
@@ -229,19 +250,19 @@ The schema is the single source of truth for field names and their writable/read
 
 **Ethernet pinned sets:**
 
-1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list: `["addresses", "carrier", "dns_servers", "driver", "enabled", "ethernet", "mac", "mtu", "name", "routes", "type"]`. If a field is added or removed from the JSON schema without updating the backend, this test fails.
+1. **Field set assertion**: a test enumerates all field names in the ethernet schema and asserts they match a pinned list: `["carrier", "driver", "enabled", "ethernet", "ipv4", "ipv6", "mac", "mtu", "name", "type"]`. If a field is added or removed from the JSON schema without updating the backend, this test fails.
 
-2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list: `["addresses", "enabled", "mtu", "routes"]`.
+2. **Writable field assertion**: a test filters fields by `x-netfyr-writable: true` and asserts the set matches a pinned list: `["enabled", "ipv4", "ipv6", "mtu"]`.
 
-3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list: `["carrier", "dns_servers", "driver", "ethernet", "mac", "name", "type"]`.
+3. **Read-only field assertion**: a test filters fields by `x-netfyr-writable: false` and asserts the set matches a pinned list: `["carrier", "driver", "ethernet", "mac", "name", "type"]`.
 
 **WiFi pinned sets:**
 
-1. **Field set assertion**: `["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "type", "wifi"]`.
+1. **Field set assertion**: `["carrier", "driver", "enabled", "ipv4", "ipv6", "mac", "mtu", "name", "type", "wifi"]`.
 
-2. **Writable field assertion**: `["addresses", "enabled", "mtu", "routes"]`.
+2. **Writable field assertion**: `["enabled", "ipv4", "ipv6", "mtu"]`.
 
-3. **Read-only field assertion**: `["carrier", "dns_servers", "driver", "mac", "name", "type", "wifi"]`.
+3. **Read-only field assertion**: `["carrier", "driver", "mac", "name", "type", "wifi"]`.
 
 Each assertion message instructs the developer to update the test AND the corresponding backend code when the schema changes. This prevents a common class of bug where a schema change compiles cleanly but breaks at runtime because the query or apply layer doesn't know about the new field.
 
@@ -267,9 +288,10 @@ Feature: Schema registry initialization
 Feature: Ethernet schema validation
   Scenario: Valid ethernet state passes validation
     Given a State with entity_type "ethernet" and fields:
-      | field     | value            |
-      | mtu       | 1500             |
-      | addresses | ["10.0.1.50/24"] |
+      | field | value                                  |
+      | mtu   | 1500                                   |
+      | ipv4  | {"addresses": ["10.0.1.50/24"]}        |
+      | ipv6  | {"addresses": ["2001:db8::50/64"]}     |
     When validate() is called
     Then it returns Ok
 
@@ -323,20 +345,20 @@ Feature: Ethernet schema validation
     When validate() (not validate_writable) is called
     Then it returns Ok (technology sub-objects are read-only but valid in query results)
 
-  Scenario: Route object validation
+  Scenario: Route object validation within ipv4 sub-object
     Given a State with entity_type "ethernet" and fields:
-      | field  | value |
-      | routes | [{"destination": "0.0.0.0/0", "gateway": "10.0.1.1", "metric": 100}] |
+      | field | value |
+      | ipv4  | {"routes": [{"destination": "0.0.0.0/0", "gateway": "10.0.1.1", "metric": 100}]} |
     When validate() is called
     Then it returns Ok
 
   Scenario: Route without required destination is rejected
     Given a State with entity_type "ethernet" and fields:
-      | field  | value |
-      | routes | [{"gateway": "10.0.1.1"}] |
+      | field | value |
+      | ipv4  | {"routes": [{"gateway": "10.0.1.1"}]} |
     When validate() is called
     Then it returns ValidationErrors
-    And the errors include a MissingRequired error for "routes[0].destination"
+    And the errors include a MissingRequired error for "ipv4.routes[0].destination"
 
   Scenario: Multiple validation errors are collected
     Given a State with entity_type "ethernet" and fields mtu=99999 and an unknown field "foo"="bar"
@@ -344,42 +366,64 @@ Feature: Ethernet schema validation
     Then it returns ValidationErrors with at least 2 errors
     And one error is for field "mtu" and another for field "foo"
 
-  Scenario: Duplicate addresses are rejected
+  Scenario: Duplicate IPv4 addresses are rejected
     Given a State with entity_type "ethernet" and fields:
-      | field     | value                              |
-      | addresses | ["10.0.1.50/24", "10.0.1.50/24"]   |
+      | field | value                                                |
+      | ipv4  | {"addresses": ["10.0.1.50/24", "10.0.1.50/24"]}     |
     When validate() is called
     Then it returns ValidationErrors
-    And the errors include a ConstraintViolation error for field "addresses"
+    And the errors include a ConstraintViolation error for field "ipv4.addresses"
     And the message mentions duplicate address "10.0.1.50/24"
 
-  Scenario: IPv6 addresses are accepted
+  Scenario: IPv6 addresses are accepted in ipv6 sub-object
     Given a State with entity_type "ethernet" and fields:
-      | field     | value              |
-      | addresses | ["fe80::1/64"]     |
+      | field | value                              |
+      | ipv6  | {"addresses": ["2001:db8::1/64"]}  |
     When validate() is called
     Then it returns Ok
 
   Scenario: Map-format addresses with lifetimes are accepted
     Given a State with entity_type "ethernet" and fields:
-      | field     | value                                                                  |
-      | addresses | [{"address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800}] |
+      | field | value                                                                            |
+      | ipv4  | {"addresses": [{"address": "10.0.1.50/24", "valid_lft": 3600, "preferred_lft": 1800}]} |
     When validate() is called
     Then it returns Ok
 
+  Scenario: IPv6 map-format addresses with DAD state are accepted
+    Given a State with entity_type "ethernet" and fields:
+      | field | value                                                                                                           |
+      | ipv6  | {"addresses": [{"address": "2001:db8::1/64", "valid_lft": 86400, "preferred_lft": 14400, "dad_state": "preferred"}]} |
+    When validate() is called
+    Then it returns Ok
+
+  Scenario: IPv6 link_local and dad_transmits fields are accepted
+    Given a State with entity_type "ethernet" and fields:
+      | field | value                                          |
+      | ipv6  | {"link_local": "eui64", "dad_transmits": 1}    |
+    When validate() is called
+    Then it returns Ok
+
+  Scenario: Invalid ipv6 link_local value is rejected
+    Given a State with entity_type "ethernet" and fields:
+      | field | value                          |
+      | ipv6  | {"link_local": "random"}       |
+    When validate() is called
+    Then it returns ValidationErrors
+    And the errors include a ConstraintViolation for field "ipv6.link_local"
+
   Scenario: Route with extended attributes is accepted
     Given a State with entity_type "ethernet" and fields:
-      | field  | value                                                                                  |
-      | routes | [{"destination": "10.0.0.0/8", "gateway": "10.0.1.1", "metric": 100, "mtu": 1400, "table": 100, "tos": 16}] |
+      | field | value                                                                                                        |
+      | ipv4  | {"routes": [{"destination": "10.0.0.0/8", "gateway": "10.0.1.1", "metric": 100, "mtu": 1400, "table": 100, "tos": 16}]} |
     When validate() is called
     Then it returns Ok
 
 Feature: WiFi schema validation
   Scenario: Valid wifi state passes validation
     Given a State with entity_type "wifi" and fields:
-      | field     | value            |
-      | mtu       | 1500             |
-      | addresses | ["10.0.1.50/24"] |
+      | field | value                                |
+      | mtu   | 1500                                 |
+      | ipv4  | {"addresses": ["10.0.1.50/24"]}      |
     When validate() is called
     Then it returns Ok
 
@@ -439,34 +483,34 @@ Feature: Schema-to-code divergence protection
   Scenario: Ethernet schema fields match pinned set
     Given a new SchemaRegistry
     When all field names from the ethernet schema are collected and sorted
-    Then they match ["addresses", "carrier", "dns_servers", "driver", "enabled", "ethernet", "mac", "mtu", "name", "routes", "type"]
+    Then they match ["carrier", "driver", "enabled", "ethernet", "ipv4", "ipv6", "mac", "mtu", "name", "type"]
     And adding or removing a field from the JSON schema without updating the test causes a failure
 
   Scenario: Ethernet writable fields match pinned set
     Given a new SchemaRegistry
     When ethernet fields with x-netfyr-writable=true are collected and sorted
-    Then they match ["addresses", "enabled", "mtu", "routes"]
+    Then they match ["enabled", "ipv4", "ipv6", "mtu"]
 
   Scenario: Ethernet read-only fields match pinned set
     Given a new SchemaRegistry
     When ethernet fields with x-netfyr-writable=false are collected and sorted
-    Then they match ["carrier", "dns_servers", "driver", "ethernet", "mac", "name", "type"]
+    Then they match ["carrier", "driver", "ethernet", "mac", "name", "type"]
 
   Scenario: WiFi schema fields match pinned set
     Given a new SchemaRegistry
     When all field names from the wifi schema are collected and sorted
-    Then they match ["addresses", "carrier", "dns_servers", "driver", "enabled", "mac", "mtu", "name", "routes", "type", "wifi"]
+    Then they match ["carrier", "driver", "enabled", "ipv4", "ipv6", "mac", "mtu", "name", "type", "wifi"]
     And adding or removing a field from the JSON schema without updating the test causes a failure
 
   Scenario: WiFi writable fields match pinned set
     Given a new SchemaRegistry
     When wifi fields with x-netfyr-writable=true are collected and sorted
-    Then they match ["addresses", "enabled", "mtu", "routes"]
+    Then they match ["enabled", "ipv4", "ipv6", "mtu"]
 
   Scenario: WiFi read-only fields match pinned set
     Given a new SchemaRegistry
     When wifi fields with x-netfyr-writable=false are collected and sorted
-    Then they match ["carrier", "dns_servers", "driver", "mac", "name", "type", "wifi"]
+    Then they match ["carrier", "driver", "mac", "name", "type", "wifi"]
 
 Feature: Unknown entity type handling
   Scenario: Validate state with unknown entity type

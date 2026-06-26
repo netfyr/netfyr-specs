@@ -18,7 +18,7 @@ The `generate_diff()` function in `diff.rs` must check `x-netfyr-comparison-keys
 2. If `Some(keys)` is returned: match list elements by extracting only the key fields from each element. Two elements with the same key values are considered the same item regardless of other fields.
 3. If `None`: use full-value equality (existing behavior).
 
-The `addresses` field in `ip.json` already has `"x-netfyr-comparison-keys": ["address"]`. This means `{"address": "10.0.1.50/24", "valid_lft": 3600}` and `{"address": "10.0.1.50/24", "valid_lft": 1800}` are the same element — no diff.
+The `addresses` field inside the `ipv4` sub-object in `ip.json` already has `"x-netfyr-comparison-keys": ["address"]`. This means `{"address": "10.0.1.50/24", "valid_lft": 3600}` and `{"address": "10.0.1.50/24", "valid_lft": 1800}` are the same element — no diff.
 
 ### Schema registry
 

@@ -1,7 +1,7 @@
 # SPEC-401: DHCPv4 Factory
 
 ## What
-Implement the DHCPv4 factory in the `netfyr-backend` crate. This factory runs a DHCPv4 client on the interface identified by the policy's selector, acquires a lease, and produces an `State` containing the lease-acquired configuration (addresses, routes, DNS servers). On lease renewal or change, the factory notifies the daemon to trigger re-reconciliation. The DHCPv4 factory only runs inside the daemon -- the CLI cannot run DHCP directly.
+Implement the DHCPv4 factory in the `netfyr-backend` crate. This factory runs a DHCPv4 client on the interface identified by the policy's selector, acquires a lease, and produces a `State` containing `enabled: true` at the top level and an `ipv4` sub-object with the lease-acquired configuration (addresses, routes, DNS servers). On lease renewal or change, the factory notifies the daemon to trigger re-reconciliation. The DHCPv4 factory only runs inside the daemon -- the CLI cannot run DHCP directly.
 
 ## Why
 DHCP is the most common dynamic network configuration method. Many environments require a mix of static and dynamic configuration: for example, a server might have a statically configured management interface alongside a DHCP-configured production interface. The DHCPv4 factory allows netfyr to manage both through the same policy model. By modeling DHCP as a factory that produces state, DHCP-acquired configuration participates in the same reconciliation and conflict resolution as static configuration, enabling predictable field-level merging between static and dynamic sources.
@@ -101,7 +101,7 @@ impl Dhcpv4Factory {
     /// 1. The interface is brought UP so DHCP discovery packets can be sent.
     /// 2. Reconciliation does not tear down the interface while DHCP is pending.
     /// Once a lease is acquired, the produced state is updated to include
-    /// addresses, routes, and DNS servers from the lease (operstate: up is retained).
+    /// an `ipv4` sub-object with addresses, routes, and DNS servers from the lease (enabled: true is retained).
     pub async fn start(
         interface: &str,
         policy_name: &str,
@@ -114,7 +114,7 @@ impl Dhcpv4Factory {
 
     /// Get the current produced state.
     /// - Before lease: returns the pending state (enabled: true only).
-    /// - After lease: returns the full state (enabled: true + addresses + routes + dns).
+    /// - After lease: returns the full state (enabled: true + ipv4: {addresses, routes, dns_servers}).
     /// - After stop: returns None.
     pub fn current_state(&self) -> Option<&State>;
 
@@ -165,7 +165,7 @@ This solves the chicken-and-egg problem: DHCP requires the interface to be UP to
 
 ### Produced State (after lease)
 
-When a lease is acquired, the factory updates its produced state to include the full lease data. The `operstate: up` field is retained:
+When a lease is acquired, the factory updates its produced state to include the full lease data. The `enabled: true` field stays at the top level (it's a link-level property), while addresses, routes, and DNS servers are nested inside an `ipv4` sub-object:
 
 ```rust
 fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priority: u32) -> State {
@@ -177,6 +177,11 @@ fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priorit
         FieldValue { value: Value::Bool(true), provenance: Provenance::UserConfigured },
     );
 
+    // Build ipv4 sub-object containing addresses, routes, and dns_servers.
+    // These fields are nested under an `ipv4` map field rather than at the
+    // top level, matching the project-wide ipv4/ipv6 sub-object structure.
+    let mut ipv4_map = IndexMap::new();
+
     // IP address from the lease, with kernel lifetime information.
     // Addresses are stored as maps with `address`, `valid_lft`, and
     // `preferred_lft` keys. The lifetime fields match what the kernel
@@ -186,7 +191,7 @@ fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priorit
     addr_map.insert("address".into(), Value::String(format!("{}/{}", lease.ip, lease.subnet_mask_to_prefix())));
     addr_map.insert("valid_lft".into(), Value::U64(lease.lease_time as u64));
     addr_map.insert("preferred_lft".into(), Value::U64(lease.lease_time as u64));
-    fields.insert(
+    ipv4_map.insert(
         "addresses".to_string(),
         FieldValue { value: Value::List(vec![Value::Map(addr_map)]), provenance: Provenance::UserConfigured },
     );
@@ -201,7 +206,7 @@ fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priorit
         route.insert("destination".into(), Value::String("0.0.0.0/0".into()));
         route.insert("gateway".into(), Value::String(gateway.to_string()));
         route.insert("metric".into(), Value::U64(100));
-        fields.insert(
+        ipv4_map.insert(
             "routes".to_string(),
             FieldValue { value: Value::List(vec![Value::Map(route)]), provenance: Provenance::UserConfigured },
         );
@@ -209,7 +214,7 @@ fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priorit
 
     // DNS servers (option 6)
     if !lease.dns_servers.is_empty() {
-        fields.insert(
+        ipv4_map.insert(
             "dns_servers".to_string(),
             FieldValue {
                 value: Value::List(lease.dns_servers.iter().map(|s| Value::String(s.to_string())).collect()),
@@ -217,6 +222,8 @@ fn lease_to_state(lease: &DhcpLease, interface: &str, policy_name: &str, priorit
             },
         );
     }
+
+    fields.insert("ipv4".to_string(), FieldValue { value: Value::Map(ipv4_map), provenance: Provenance::UserConfigured });
 
     State {
         entity_type: "ethernet".to_string(),
@@ -322,15 +329,16 @@ Feature: DHCPv4 factory
     And a DHCP server is running on the network
     When the factory completes the DHCP handshake
     Then a LeaseAcquired event is sent
-    And the produced State contains the leased IP address
-    And the produced State contains the default gateway route
+    And the produced State contains the leased IP address inside the ipv4 sub-object
+    And the produced State contains the default gateway route inside the ipv4 sub-object
 
   Scenario: Lease produces correct State fields
     Given a DHCP lease with IP 10.0.1.50, mask 255.255.255.0, gateway 10.0.1.1, DNS 10.0.1.2
     When lease_to_state is called
-    Then the State has addresses=[{address: "10.0.1.50/24", valid_lft: 3600, preferred_lft: 3600}]
-    And the State has routes with destination="0.0.0.0/0" gateway="10.0.1.1" metric=100
-    And the State has dns_servers=["10.0.1.2"]
+    Then the State has enabled=true at the top level
+    And the State has an ipv4 sub-object containing addresses=[{address: "10.0.1.50/24", valid_lft: 3600, preferred_lft: 3600}]
+    And the ipv4 sub-object has routes with destination="0.0.0.0/0" gateway="10.0.1.1" metric=100
+    And the ipv4 sub-object has dns_servers=["10.0.1.2"]
 
   Scenario: Factory sends LeaseRenewed on renewal
     Given a factory with an active lease
@@ -357,13 +365,13 @@ Feature: DHCPv4 factory
   Scenario: current_state returns pending state before lease
     Given a newly started factory on interface "eth0"
     When current_state() is called before any lease is acquired
-    Then it returns Some(State) with enabled=true and no addresses/routes
+    Then it returns Some(State) with enabled=true and no ipv4 sub-object
     And the state's selector matches interface "eth0"
 
   Scenario: current_state returns full state after lease
     Given a factory that has acquired a lease with IP 10.0.1.50/24
     When current_state() is called
-    Then it returns Some(State) with enabled=true, addresses, routes, and dns
+    Then it returns Some(State) with enabled=true and an ipv4 sub-object containing addresses, routes, and dns_servers
 
   Scenario: Pending state ensures interface is UP for DHCP discovery
     Given an interface "eth0" that is currently link-down

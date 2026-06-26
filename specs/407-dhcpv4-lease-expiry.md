@@ -14,7 +14,7 @@ A DHCP lease has a finite lifetime. When the lease expires without successful re
 
 When the daemon receives `FactoryEvent::LeaseExpired`:
 1. Remove the factory's produced state from the policy store (the produced state reverts to the pending state with only `enabled: true`).
-2. Trigger re-reconciliation. The reconciler will see that the desired state no longer includes the DHCP address and will generate a Remove operation for the address.
+2. Trigger re-reconciliation. The reconciler will see that the desired state's `ipv4` sub-object no longer includes the DHCP address and will generate a Remove operation for the address.
 3. The factory internally tears down the UDP socket and creates a fresh packet socket to restart DHCP discovery from scratch.
 
 ### Re-acquisition after expiry

@@ -56,11 +56,15 @@ netfyr query -o json          # short flag
   mac: aa:bb:cc:dd:ee:ff
   carrier: true
   speed: 1000
-  addresses:
-    - 10.0.1.50/24
-  routes:
-    - destination: 0.0.0.0/0
-      gateway: 10.0.1.1
+  ipv4:
+    addresses:
+      - 10.0.1.50/24
+    routes:
+      - destination: 0.0.0.0/0
+        gateway: 10.0.1.1
+  ipv6:
+    addresses:
+      - fe80::1/64
 ```
 
 **JSON output**:
@@ -73,8 +77,13 @@ netfyr query -o json          # short flag
     "mac": "aa:bb:cc:dd:ee:ff",
     "carrier": true,
     "speed": 1000,
-    "addresses": ["10.0.1.50/24"],
-    "routes": [{"destination": "0.0.0.0/0", "gateway": "10.0.1.1"}]
+    "ipv4": {
+      "addresses": ["10.0.1.50/24"],
+      "routes": [{"destination": "0.0.0.0/0", "gateway": "10.0.1.1"}]
+    },
+    "ipv6": {
+      "addresses": ["fe80::1/64"]
+    }
   }
 ]
 ```
@@ -214,7 +223,8 @@ Feature: netfyr query CLI command (daemon-free mode)
     Given the system has ethernet interfaces eth0 and eth1
     When the user runs "netfyr query"
     Then the output lists all entities in YAML format
-    And each entry shows type, selector properties, and config fields at the top level
+    And each entry shows type, selector properties, and config fields
+    And addresses and routes appear under ipv4/ipv6 sub-objects
 
   Scenario: Query by entity type via selector
     Given the system has ethernet/eth0 and ethernet/eth1
@@ -238,10 +248,11 @@ Feature: netfyr query CLI command (daemon-free mode)
     Then only ethernet interfaces using driver ixgbe are shown
 
   Scenario: YAML output format (default)
-    Given ethernet/eth0 exists with mtu=1500 and addresses
+    Given ethernet/eth0 exists with mtu=1500 and ipv4.addresses
     When the user runs "netfyr query --selector name=eth0"
     Then the output is valid YAML
-    And it contains the entity type, selector properties, and config fields at the top level
+    And it contains the entity type, selector properties, and config fields
+    And addresses and routes appear under ipv4/ipv6 sub-objects
 
   Scenario: JSON output format
     Given ethernet/eth0 exists
@@ -291,7 +302,7 @@ Feature: netfyr query CLI command (daemon mode)
   Scenario: Daemon mode can return DHCP-acquired state
     Given the netfyr daemon is running with a DHCP lease on eth0
     When the user runs "netfyr query --selector name=eth0"
-    Then the output includes DHCP-acquired addresses and routes
+    Then the output includes DHCP-acquired ipv4.addresses and ipv4.routes
 
 Feature: Integration tests for CLI query (shell scripts)
   Scenario: Query veth interface in namespace
@@ -300,7 +311,7 @@ Feature: Integration tests for CLI query (shell scripts)
     When `netfyr query -s name=veth-test0 -o json` is run
     Then the exit code is 0
     And the JSON output contains one entity with name "veth-test0"
-    And the entity has mtu=1400 and addresses containing "10.99.0.1/24"
+    And the entity has mtu=1400 and ipv4.addresses containing "10.99.0.1/24"
 
   Scenario: Query all interfaces in namespace returns both veth ends
     Given a namespace with a veth pair "veth-test0"/"veth-test1"

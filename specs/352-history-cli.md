@@ -97,8 +97,12 @@ State after:
 - type: ethernet
   name: eth0
   mtu: 9000
-  addresses:
-    - 10.0.1.50/24
+  ipv4:
+    addresses:
+      - 10.0.1.50/24
+  ipv6:
+    addresses:
+      - fe80::1/64
   carrier: true
 ```
 
@@ -106,7 +110,7 @@ The "State after" section uses exactly the same YAML format as `netfyr query` ou
 
 The diff section uses unified-diff style (see SPEC-203 for the full format definition):
 - Scalar field changes show separate red (`-old`) and green (`+new`) lines.
-- List field changes (addresses, routes) show a field-name header followed by per-element `+`/`-` lines. Only changed elements are shown; unchanged elements are omitted. Route elements use the format `destination metric N` (omitting metric when 0).
+- Protocol sub-object changes (`ipv4`, `ipv6`) show a sub-object header line (e.g., `ipv4:`) followed by indented sub-field changes. List field changes (e.g., `ipv4.addresses`, `ipv4.routes`) show a field-name header followed by per-element `+`/`-` lines. Only changed elements are shown; unchanged elements are omitted. Route elements use the format `destination metric N` (omitting metric when 0).
 
 **Per-field outcome annotations**: when the entry has an `Applied` outcome, each field change in the diff is annotated with its individual result. Annotations are right-aligned after the field value, enclosed in brackets. The rules for which annotations are shown:
 - `[failed]` and `[skipped]` are always shown.
@@ -129,10 +133,11 @@ Example with mixed outcomes:
 ```
 Diff:
   ~ ethernet enp7s0
-      dns_servers:
-        +192.168.122.1                [skipped]
-      routes:
-        +0.0.0.0/0                    [failed]
+      ipv4:
+        dns_servers:
+          +192.168.122.1              [skipped]
+        routes:
+          +0.0.0.0/0                  [failed]
       -mtu: 1492                      [skipped]
 Outcome: applied (0 succeeded, 1 failed, 2 skipped)
 ```
@@ -141,10 +146,11 @@ Example with list field changes:
 ```
 Diff:
   ~ ethernet enp7s0
-      addresses:
-        +172.25.14.22/32
-      routes:
-        +172.25.14.22/32 metric 0
+      ipv4:
+        addresses:
+          +172.25.14.22/32
+        routes:
+          +172.25.14.22/32 metric 0
 ```
 
 #### JSON output (`-o json`)
@@ -320,7 +326,7 @@ A visual separator `──── daemon restart ────` is inserted betwee
 
 The detail format (`--show`) renders the full `JournalEntry` in a human-readable layout matching the format shown in the User Interaction section. The diff section uses unified-diff style as defined in SPEC-203: scalar fields show `-old` / `+new` line pairs; list fields show a header followed by per-element `+`/`-` lines (unchanged elements omitted). When color is enabled, the entire `+` line is green and the entire `-` line is red (not just the `+`/`-` prefix character — the field name and value are colored too).
 
-The "State after" section must use exactly the same YAML serialization as `netfyr query` (SPEC-302): a YAML block-style sequence where each element has `type`, selector properties, and configuration fields at the top level. Lists (addresses, routes) use YAML block sequences, never JSON-style inline arrays or objects. The implementation must reuse the same serialization code path as `netfyr query` to guarantee format consistency.
+The "State after" section must use exactly the same YAML serialization as `netfyr query` (SPEC-302): a YAML block-style sequence where each element has `type`, selector properties, and configuration fields at the top level. Addresses and routes appear under `ipv4:` / `ipv6:` sub-objects. Lists (addresses, routes) use YAML block sequences, never JSON-style inline arrays or objects. The implementation must reuse the same serialization code path as `netfyr query` to guarantee format consistency.
 
 ### Varlink API additions
 
@@ -406,7 +412,7 @@ Shell test script rules (from SPEC-001):
 Verifies `netfyr history` shows recorded entries with proper formatting:
 1. Create veth pair `veth-e2e0`/`veth-e2e1`.
 2. Set `NETFYR_JOURNAL_DIR` to a temp directory.
-3. Apply policy A (named `veth-e2e0-a`) setting mtu=1400 and address `10.99.0.1/24` on `veth-e2e0`.
+3. Apply policy A (named `veth-e2e0-a`) setting mtu=1400 and ipv4 address `10.99.0.1/24` on `veth-e2e0`.
 4. Apply policy B (named `veth-e2e0-b`) setting mtu=1300 on `veth-e2e0`.
 5. Run `netfyr history -n 5`.
 6. Verify the output contains 2 entries in reverse chronological order (most recent first).
@@ -432,7 +438,7 @@ Verifies `netfyr history --show` displays full entry detail:
    - Contains `- type: ethernet` (YAML sequence element with type field).
    - Contains `  name: veth-e2e0`.
    - Contains `  mtu: 1400`.
-   - Addresses (if present) are listed as a YAML block sequence (`- addr` per line), not a JSON array.
+   - Addresses (if present) appear under `ipv4:` / `ipv6:` sub-objects as YAML block sequences (`- addr` per line), not JSON arrays.
    - Does NOT contain JSON-style inline arrays like `["..."]` or inline objects like `{"..."}`.
 
 #### 19b. History show state-after format matches query (`352-history-state-format.sh`)
@@ -440,11 +446,11 @@ Verifies that `netfyr history --show` state-after section matches `netfyr query`
 1. Create veth pair `veth-e2e0`/`veth-e2e1`.
 2. Add address `10.99.0.1/24` to `veth-e2e0`.
 3. Set `NETFYR_JOURNAL_DIR` to a temp directory.
-4. Apply a policy setting mtu=1400 and addresses=`["10.99.0.1/24"]` on `veth-e2e0`.
+4. Apply a policy setting mtu=1400 and ipv4.addresses=`["10.99.0.1/24"]` on `veth-e2e0`.
 5. Run `netfyr query -s name=veth-e2e0` and capture the YAML output.
 6. Run `netfyr history --show 1` and extract the "State after" section (everything after the `State after:` line).
-7. Verify the state-after YAML structure matches the query output: same field names, same block-style formatting for lists, same field ordering.
-8. Specifically verify addresses appear as `- 10.99.0.1/24` (block sequence), not `["10.99.0.1/24"]` (JSON array).
+7. Verify the state-after YAML structure matches the query output: same field names, same block-style formatting for lists, same field ordering. Addresses and routes appear under `ipv4:` / `ipv6:` sub-objects.
+8. Specifically verify addresses appear under `ipv4:` as `- 10.99.0.1/24` (block sequence), not `["10.99.0.1/24"]` (JSON array).
 
 #### 20. History JSON output (`352-history-json.sh`)
 Verifies `netfyr history -o json` produces valid JSON:
@@ -641,7 +647,7 @@ Feature: CHANGES column inline values
     Then the CHANGES column shows 192.168.1.100/24 (non-link-local is shown first)
 
   Scenario: DNS nameserver changes show ns shorthand
-    Given a journal entry where nameserver 8.8.8.8 was added on sys:dns
+    Given a journal entry where ipv4 nameserver 8.8.8.8 was added on sys:dns
     When `netfyr history` is run
     Then the CHANGES column shows "+ns 8.8.8.8"
 
@@ -722,13 +728,13 @@ Feature: History detail command
     And the "State after" section uses the same YAML format as `netfyr query` output (SPEC-302)
 
   Scenario: State-after format matches query output
-    Given a journal entry for ethernet eth0 with mtu=9000, addresses=["10.0.1.50/24"], carrier=true
+    Given a journal entry for ethernet eth0 with mtu=9000, ipv4.addresses=["10.0.1.50/24"], carrier=true
     When `netfyr history --show <seq>` is run
     Then the "State after" section contains "- type: ethernet"
     And it contains "  name: eth0"
     And it contains "  mtu: 9000"
-    And addresses are listed as a YAML block sequence (one "- addr" per line), not a JSON array
-    And routes are listed as a YAML block sequence with destination/gateway/metric fields, not JSON objects
+    And addresses appear under "ipv4:" / "ipv6:" sub-objects as YAML block sequences (one "- addr" per line), not JSON arrays
+    And routes appear under "ipv4:" / "ipv6:" sub-objects as YAML block sequences with destination/gateway/metric fields, not JSON objects
 
   Scenario: Detail diff shows scalar change as unified-diff lines
     Given a journal entry where mtu changed from 1500 to 9000 on ethernet eth0
@@ -744,31 +750,33 @@ Feature: History detail command
     And the color does not apply only to the "+" or "-" character
 
   Scenario: Detail diff shows list field additions as per-element lines
-    Given a journal entry where address 172.25.14.22/32 was added to ethernet enp7s0
+    Given a journal entry where ipv4 address 172.25.14.22/32 was added to ethernet enp7s0
     When `netfyr history --show <seq>` is run
-    Then the diff section contains a line "      addresses:"
-    And the diff section contains a line "        +172.25.14.22/32"
+    Then the diff section contains a line "      ipv4:"
+    And the diff section contains a line "        addresses:"
+    And the diff section contains a line "          +172.25.14.22/32"
     And unchanged addresses are not shown
 
   Scenario: Detail diff shows route changes with readable format
-    Given a journal entry where route 10.0.0.0/8 metric 100 was added to ethernet eth0
+    Given a journal entry where ipv4 route 10.0.0.0/8 metric 100 was added to ethernet eth0
     When `netfyr history --show <seq>` is run
-    Then the diff section contains a line "      routes:"
-    And the diff section contains a line "        +10.0.0.0/8 metric 100"
+    Then the diff section contains a line "      ipv4:"
+    And the diff section contains a line "        routes:"
+    And the diff section contains a line "          +10.0.0.0/8 metric 100"
 
   Scenario: Detail diff shows per-field outcome annotations on mixed results
-    Given a journal entry where dns_servers was skipped, routes failed, and mtu was skipped
+    Given a journal entry where ipv4.dns_servers was skipped, ipv4.routes failed, and mtu was skipped
     When `netfyr history --show <seq>` is run
     Then each field change line has a right-aligned annotation
-    And the dns_servers line ends with "[skipped]"
-    And the routes line ends with "[failed]"
+    And the ipv4.dns_servers line ends with "[skipped]"
+    And the ipv4.routes line ends with "[failed]"
     And the mtu line ends with "[skipped]"
 
   Scenario: Detail diff shows [applied] annotation only with mixed outcomes
-    Given a journal entry where mtu succeeded and routes failed
+    Given a journal entry where mtu succeeded and ipv4.routes failed
     When `netfyr history --show <seq>` is run
     Then the mtu line ends with "[applied]"
-    And the routes line ends with "[failed]"
+    And the ipv4.routes line ends with "[failed]"
 
   Scenario: Detail diff omits annotations when all fields succeeded
     Given a journal entry where all field changes succeeded
@@ -847,7 +855,7 @@ Feature: History with no journal directory
 Feature: End-to-end history list
   Scenario: History shows recorded entries with inline values and dynamic widths
     Given a namespace with a veth pair and NETFYR_JOURNAL_DIR set
-    And policy A named "veth-e2e0-a" (mtu=1400, address 10.99.0.1/24) was applied
+    And policy A named "veth-e2e0-a" (mtu=1400, ipv4 address 10.99.0.1/24) was applied
     And policy B named "veth-e2e0-b" (mtu=1300) was applied
     When `netfyr history -n 5` is run
     Then the output contains 2 entries in reverse chronological order
@@ -873,11 +881,11 @@ Feature: End-to-end history show
     And the "State after" section does not contain JSON-style inline arrays or objects
 
   Scenario: History --show state-after format matches query output
-    Given a namespace with a veth pair, address 10.99.0.1/24, and a journal with one apply entry
+    Given a namespace with a veth pair, ipv4 address 10.99.0.1/24, and a journal with one apply entry
     When `netfyr query -s name=veth-e2e0` YAML output is captured
     And `netfyr history --show 1` is run
     Then the "State after" section uses the same YAML block-style format as the query output
-    And addresses appear as a YAML block sequence ("- 10.99.0.1/24"), not a JSON array
+    And addresses appear under "ipv4:" as a YAML block sequence ("- 10.99.0.1/24"), not a JSON array
 
 Feature: End-to-end history JSON
   Scenario: History -o json produces valid JSON

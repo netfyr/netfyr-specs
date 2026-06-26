@@ -45,38 +45,38 @@ NETFYR_APPLY_DEFAULT_DIR=/opt/netfyr/policies netfyr apply
 # Successful apply (daemon-free mode):
 Applied 3 changes (2 entities modified, 1 entity added).
   ~ ethernet eth0: mtu 1500 -> 9000
-  ~ ethernet eth0: added address 10.0.1.51/24
+  ~ ethernet eth0: +ipv4.addresses 10.0.1.51/24
   + ethernet eth1: created
 
 # No changes needed:
 No changes needed. System is already in desired state.
 
 # DHCP policy without daemon:
-Error: policy "eth0-dhcp" uses factory "dhcpv4" which requires the netfyr daemon.
+Error: policy "eth0-dhcp" uses factory "dhcpv4"/"dhcpv6" which requires the netfyr daemon.
 Start the daemon with: systemctl start netfyr
 
 # Daemon mode:
 Submitted 3 policies to daemon. Applied 2 changes.
   ~ ethernet eth0: mtu 1500 -> 9000
-  + ethernet eth1: created (DHCP lease acquired: 10.0.1.50/24)
+  + ethernet eth1: created (DHCP lease acquired: ipv4.addresses [10.0.1.50/24])
 
 # Partial failure:
 Applied 2 of 3 changes. 1 failed.
   ~ ethernet eth0: mtu 1500 -> 9000
-  ~ ethernet eth0: added address 10.0.1.51/24
+  ~ ethernet eth0: +ipv4.addresses 10.0.1.51/24
   x ethernet eth99: failed -- interface not found
 
 # Conflicts detected:
 Warning: 1 field conflict detected. Conflicting fields were not applied.
   ethernet eth0 mtu: policy "team-a" sets 9000, policy "team-b" sets 1500 (both priority 100)
 Applied 2 changes (1 entity modified).
-  ~ ethernet eth0: added address 10.0.1.51/24
-  ~ dns global: added server 10.0.1.2
+  ~ ethernet eth0: +ipv4.addresses 10.0.1.51/24
+  ~ dns global: +ipv4.dns_servers 10.0.1.2
 
 # Dry-run:
 Dry run: 2 changes would be applied.
   ~ ethernet eth0: mtu 1500 -> 9000
-  + ethernet eth1: mtu 1500, addresses [10.0.1.50/24]
+  + ethernet eth1: mtu 1500, ipv4.addresses [10.0.1.50/24]
 ```
 
 Skipped operations (from `ApplyReport.skipped`) are not displayed. They represent internal backend decisions (e.g., idempotent no-ops for addresses already present or absent) that are not actionable by the user. Only succeeded (`~`, `+`, `-`) and failed (`x`) operations appear in the output.
@@ -256,7 +256,7 @@ async fn run_apply_daemon(
    - If it's a directory: recursively find all `.yaml` and `.yml` files and parse each.
 2. For each YAML document:
    - If it has `kind: policy`: parse as a Policy definition. A policy has `selector:` (matching criteria) and `state:` (desired configuration) as separate sections.
-   - If it has no `kind` field (bare shorthand): it has a `selector:` section and top-level state fields (e.g., `mtu`, `addresses`). Auto-wrap into a static policy with default priority (100). The policy name is derived from the filename (without extension).
+   - If it has no `kind` field (bare shorthand): it has a `selector:` section and top-level state fields (e.g., `mtu`, `ipv4`, `ipv6`). Auto-wrap into a static policy with default priority (100). The policy name is derived from the filename (without extension).
 3. Multi-document YAML files (separated by `---`) produce multiple policies.
 
 ### Error handling
@@ -292,7 +292,7 @@ Daemon-mode tests use the SPEC-010 harness (`require_binaries`, `daemon_test_set
 #### 1. Static policy apply and query (`301-daemon-static-apply.sh`)
 Simulates a user configuring a static interface:
 1. Create veth pair `veth-e2e0`/`veth-e2e1`.
-2. Write a static policy YAML setting `veth-e2e0` to mtu=1400 and address `10.99.0.1/24`.
+2. Write a static policy YAML setting `veth-e2e0` to mtu=1400 and ipv4={addresses: ["10.99.0.1/24"]}.
 3. Start the daemon.
 4. Run `netfyr apply` with the policy.
 5. Verify with `ip link show veth-e2e0` that mtu is 1400.
@@ -319,36 +319,36 @@ Simulates a user with a policy directory (like `/etc/netfyr/policies/`):
 Verifies basic address application:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Write a policy with one address: `10.99.0.1/24`.
+3. Write a policy with ipv4={addresses: ["10.99.0.1/24"]}.
 4. Run `netfyr apply`.
 5. Verify with `ip addr show veth-addr0` that `10.99.0.1/24` is present.
-6. Verify with `netfyr query -s name=veth-addr0 -o json` that the addresses list contains exactly `["10.99.0.1/24"]`.
+6. Verify with `netfyr query -s name=veth-addr0 -o json` that ipv4.addresses contains exactly `["10.99.0.1/24"]`.
 
 #### 9. Five addresses applied in order (`301-daemon-addr-five.sh`)
 Verifies that multiple addresses are applied and their order is preserved:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Write a policy with 5 addresses: `10.99.0.1/24`, `10.99.0.2/24`, `10.99.0.3/24`, `10.99.0.4/24`, `10.99.0.5/24`.
+3. Write a policy with ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24", "10.99.0.5/24"]}.
 4. Run `netfyr apply`.
 5. Verify with `ip addr show veth-addr0` that all 5 addresses are present.
-6. Verify with `netfyr query -s name=veth-addr0 -o json` that the addresses list contains all 5 addresses in the same order as the YAML.
+6. Verify with `netfyr query -s name=veth-addr0 -o json` that ipv4.addresses contains all 5 addresses in the same order as the YAML.
 
 #### 10. Twenty addresses applied in order (`301-daemon-addr-twenty.sh`)
 Stress test with many addresses:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Write a policy with 20 addresses: `10.99.0.1/24` through `10.99.0.20/24`.
+3. Write a policy with ipv4={addresses: ["10.99.0.1/24" through "10.99.0.20/24"]}.
 4. Run `netfyr apply`.
 5. Verify with `ip addr show veth-addr0` that all 20 addresses are present.
-6. Verify with `netfyr query -s name=veth-addr0 -o json` that the addresses list contains all 20 addresses in the same order as the YAML.
+6. Verify with `netfyr query -s name=veth-addr0 -o json` that ipv4.addresses contains all 20 addresses in the same order as the YAML.
 
 #### 11. Address replacement (`301-daemon-addr-replace.sh`)
 Verifies that replacing the address set works correctly:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Apply policy A with 5 addresses: `10.99.0.1/24` through `10.99.0.5/24`.
+3. Apply policy A with ipv4={addresses: ["10.99.0.1/24" through "10.99.0.5/24"]}.
 4. Verify all 5 are present.
-5. Apply policy B with 5 different addresses: `10.99.1.1/24` through `10.99.1.5/24`.
+5. Apply policy B with ipv4={addresses: ["10.99.1.1/24" through "10.99.1.5/24"]}.
 6. Verify with `ip addr show` that none of the old addresses (`10.99.0.*`) are present.
 7. Verify with `netfyr query` that the new 5 addresses are present in the correct order.
 
@@ -356,7 +356,7 @@ Verifies that replacing the address set works correctly:
 Verifies that applying the same addresses twice is clean:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Apply a policy with 5 addresses: `10.99.0.1/24` through `10.99.0.5/24`.
+3. Apply a policy with ipv4={addresses: ["10.99.0.1/24" through "10.99.0.5/24"]}.
 4. Verify all 5 are present in order.
 5. Apply the exact same policy again.
 6. Verify all 5 are still present in the same order.
@@ -366,7 +366,7 @@ Verifies that applying the same addresses twice is clean:
 Verifies that duplicate addresses in YAML produce a validation error:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Write a policy with duplicate addresses: `10.99.0.1/24`, `10.99.0.2/24`, `10.99.0.1/24`.
+3. Write a policy with ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.1/24"]} (duplicate).
 4. Run `netfyr apply`.
 5. Verify the exit code is non-zero (2 for validation error).
 6. Verify the error output mentions duplicate address.
@@ -376,7 +376,7 @@ Verifies that duplicate addresses in YAML produce a validation error:
 Verifies that multiple addresses on different subnets work:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Write a policy with addresses on different subnets: `10.99.0.1/24`, `10.99.1.1/24`, `10.99.2.1/24`.
+3. Write a policy with ipv4={addresses: ["10.99.0.1/24", "10.99.1.1/24", "10.99.2.1/24"]}.
 4. Run `netfyr apply`.
 5. Verify all 3 addresses are present with `ip addr show`.
 6. Verify order is preserved via `netfyr query`.
@@ -385,7 +385,7 @@ Verifies that multiple addresses on different subnets work:
 Verifies that addresses are cleaned up when a policy with no addresses replaces one that had them:
 1. Create veth pair `veth-addr0`/`veth-addr1`.
 2. Start the daemon.
-3. Apply a policy with mtu=1400 and 3 addresses: `10.99.0.1/24`, `10.99.0.2/24`, `10.99.0.3/24`.
+3. Apply a policy with mtu=1400 and ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24"]}.
 4. Verify all 3 addresses are present.
 5. Apply a new policy with only mtu=1400 (no addresses field).
 6. Verify all 3 addresses have been removed from the interface.
@@ -542,7 +542,7 @@ Feature: Integration tests for CLI apply (shell scripts)
 
   Scenario: Apply with address in namespace
     Given a namespace with a veth pair "veth-test0"/"veth-test1"
-    And a YAML file with selector name="veth-test0" and state mtu=1400, addresses=["10.99.0.1/24"]
+    And a YAML file with selector name="veth-test0" and state mtu=1400, ipv4={addresses: ["10.99.0.1/24"]}
     When `netfyr apply policy.yaml` is run
     Then the exit code is 0
     And `ip addr show veth-test0` includes "10.99.0.1/24"
@@ -557,7 +557,7 @@ Feature: End-to-end static policy workflow
   Scenario: Apply static policy and verify with ip and netfyr query
     Given a namespace with a veth pair "veth-e2e0"/"veth-e2e1"
     And the daemon is running
-    And a YAML policy with selector name=veth-e2e0 and state mtu=1400, address 10.99.0.1/24
+    And a YAML policy with selector name=veth-e2e0 and state mtu=1400, ipv4={addresses: ["10.99.0.1/24"]}
     When `netfyr apply policy.yaml` is run
     Then `ip link show veth-e2e0` shows mtu 1400
     And `ip addr show veth-e2e0` shows 10.99.0.1/24
@@ -580,40 +580,40 @@ Feature: End-to-end apply directory
 Feature: End-to-end single address
   Scenario: Apply a single address and verify it is present
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24"]
+    And a YAML policy with selector name=veth-addr0 and state ipv4={addresses: ["10.99.0.1/24"]}
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows 10.99.0.1/24
-    And `netfyr query -s name=veth-addr0 -o json` shows addresses=["10.99.0.1/24"]
+    And `netfyr query -s name=veth-addr0 -o json` shows ipv4.addresses=["10.99.0.1/24"]
 
 Feature: End-to-end five addresses in order
   Scenario: Apply five addresses and verify order is preserved
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24", "10.99.0.5/24"]
+    And a YAML policy with selector name=veth-addr0 and state ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24", "10.99.0.4/24", "10.99.0.5/24"]}
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows all 5 addresses
-    And `netfyr query -s name=veth-addr0 -o json` returns addresses in the same order as the YAML
+    And `netfyr query -s name=veth-addr0 -o json` returns ipv4.addresses in the same order as the YAML
 
 Feature: End-to-end twenty addresses in order
   Scenario: Apply twenty addresses and verify order is preserved
     Given a namespace with a veth pair "veth-addr0"/"veth-addr1" and the daemon running
-    And a YAML policy with selector name=veth-addr0 and state addresses=["10.99.0.1/24" through "10.99.0.20/24"]
+    And a YAML policy with selector name=veth-addr0 and state ipv4={addresses: ["10.99.0.1/24" through "10.99.0.20/24"]}
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-addr0` shows all 20 addresses
-    And `netfyr query -s name=veth-addr0 -o json` returns all 20 addresses in the same order as the YAML
+    And `netfyr query -s name=veth-addr0 -o json` returns all 20 ipv4.addresses in the same order as the YAML
 
 Feature: End-to-end address replacement
   Scenario: Replacing all addresses removes old ones and adds new ones in order
     Given a namespace with a veth pair and the daemon running
-    And policy A is applied with addresses=["10.99.0.1/24" through "10.99.0.5/24"]
+    And policy A is applied with ipv4={addresses: ["10.99.0.1/24" through "10.99.0.5/24"]}
     And all 5 addresses are confirmed present
-    When policy B is applied with addresses=["10.99.1.1/24" through "10.99.1.5/24"]
+    When policy B is applied with ipv4={addresses: ["10.99.1.1/24" through "10.99.1.5/24"]}
     Then none of the 10.99.0.* addresses are present
     And all 5 new 10.99.1.* addresses are present in the correct order
 
 Feature: End-to-end idempotent address re-apply
   Scenario: Applying the same addresses twice produces no duplicates
     Given a namespace with a veth pair and the daemon running
-    And a policy with addresses=["10.99.0.1/24" through "10.99.0.5/24"] is applied
+    And a policy with ipv4={addresses: ["10.99.0.1/24" through "10.99.0.5/24"]} is applied
     And all 5 are confirmed present in order
     When the exact same policy is applied again
     Then all 5 addresses are still present in the same order
@@ -622,7 +622,7 @@ Feature: End-to-end idempotent address re-apply
 Feature: End-to-end duplicate address rejection
   Scenario: Duplicate addresses in YAML produce a validation error
     Given a namespace with a veth pair and the daemon running
-    And a YAML policy with addresses=["10.99.0.1/24", "10.99.0.2/24", "10.99.0.1/24"]
+    And a YAML policy with ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.1/24"]}
     When `netfyr apply policy.yaml` is run
     Then the exit code is 2 (validation error)
     And the error output mentions duplicate address "10.99.0.1/24"
@@ -631,7 +631,7 @@ Feature: End-to-end duplicate address rejection
 Feature: End-to-end overlapping subnets
   Scenario: Addresses on different subnets coexist on the same interface
     Given a namespace with a veth pair and the daemon running
-    And a YAML policy with addresses=["10.99.0.1/24", "10.99.1.1/24", "10.99.2.1/24"]
+    And a YAML policy with ipv4={addresses: ["10.99.0.1/24", "10.99.1.1/24", "10.99.2.1/24"]}
     When `netfyr apply policy.yaml` is run
     Then all 3 addresses are present on the interface
     And `netfyr query` returns them in the same order as the YAML
@@ -639,7 +639,7 @@ Feature: End-to-end overlapping subnets
 Feature: End-to-end address removal via replace-all
   Scenario: Replacing a policy that has addresses with one that has none removes all addresses
     Given a namespace with a veth pair and the daemon running
-    And a policy with mtu=1400 and addresses=["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24"] is applied
+    And a policy with mtu=1400 and ipv4={addresses: ["10.99.0.1/24", "10.99.0.2/24", "10.99.0.3/24"]} is applied
     And all 3 addresses are confirmed present
     When a new policy with only mtu=1400 (no addresses) is applied
     Then all 3 addresses are removed from the interface

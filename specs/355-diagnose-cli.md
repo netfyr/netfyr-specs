@@ -35,7 +35,7 @@ netfyr diagnose --color never
 enp7s0: configuration drift (warning)
   Policy wants mtu=1500, system has mtu=9000
   Changed externally 10 min ago (seq 49)
-  3 addresses present that are not in policy
+  3 ipv4 addresses present that are not in policy
   → Run `netfyr apply` to re-converge
   → Or `netfyr revert 48` to restore last applied state
 
@@ -44,7 +44,7 @@ enp8s0: healthy
 
 veth-dhcp0: DHCP lease lost (critical)
   Lease expired 5 min ago (seq 51), no renewal received
-  Interface has no addresses
+  Interface has no ipv4 or ipv6 addresses
   → Check DHCP server reachability
   → Verify link connectivity with `ip link show veth-dhcp0`
 ```
@@ -65,7 +65,7 @@ When color is enabled: `critical` is red, `warning` is yellow, `healthy` is gree
     "summary": "Policy wants mtu=1500, system has mtu=9000",
     "details": [
       "Changed externally 10 min ago (seq 49)",
-      "3 addresses present that are not in policy"
+      "3 ipv4 addresses present that are not in policy"
     ],
     "suggested_actions": [
       "Run `netfyr apply` to re-converge",
@@ -157,12 +157,12 @@ Detects that a DHCP-managed interface lost its lease without renewal.
 
 - **Trigger**: a `dhcp-expire` entry exists in the window with no subsequent `dhcp-acquire` for the same policy.
 - **Severity**: `critical`.
-- **Details**: when the lease expired, which policy, current interface state (no addresses).
+- **Details**: when the lease expired, which policy, current interface state (no ipv4 addresses).
 - **Actions**: check DHCP server reachability, verify link.
 
 #### 4. Recurring flaps
 
-Detects interfaces that are bouncing — carrier or addresses changing repeatedly.
+Detects interfaces that are bouncing — carrier or ipv4/ipv6 addresses changing repeatedly.
 
 - **Trigger**: more than 3 external change entries for the same entity within the `--since` window where the same field oscillates (e.g., carrier true→false→true→false).
 - **Severity**: `warning`.
@@ -337,11 +337,11 @@ Feature: Diagnose detects configuration drift
     Then the output shows "eth0: healthy"
 
   Scenario: Drift with multiple fields
-    Given a journal with a policy-apply entry setting mtu=1500 and addresses=["10.0.1.50/24"] on eth0
-    And the current system state has mtu=9000 and addresses=["10.0.1.50/24", "10.0.1.99/24"]
+    Given a journal with a policy-apply entry setting mtu=1500 and ipv4={addresses: ["10.0.1.50/24"]} on eth0
+    And the current system state has mtu=9000 and ipv4={addresses: ["10.0.1.50/24", "10.0.1.99/24"]}
     When `netfyr diagnose -s name=eth0` is run
     Then the output shows drift for mtu
-    And the output mentions extra addresses not in policy
+    And the output mentions extra ipv4 addresses not in policy
 
 Feature: Diagnose detects carrier loss
   Scenario: Interface lost carrier
@@ -382,7 +382,7 @@ Feature: Diagnose detects recurring flaps
 
   Scenario: Multiple changes without oscillation are not flaps
     Given a journal with 5 external_change entries on eth0
-    And each entry adds a different address (no oscillation)
+    And each entry adds a different ipv4 address (no oscillation)
     When `netfyr diagnose -s name=eth0` is run
     Then the output does not show recurring flaps
 

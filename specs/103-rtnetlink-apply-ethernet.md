@@ -34,21 +34,23 @@ The `StateDiff` contains a list of `DiffOperation` entries. Each has an operatio
 2. For each field change in the operation:
    - `mtu`: `handle.link().change(LinkUnspec::new_with_index(index).mtu(value).build()).execute()`
    - `enabled`: `handle.link().change(...up().build()).execute()` or `.down()` to set IFF_UP/IFF_DOWN
-   - `addresses` (add): For each new address, in the order they appear in the desired state list, `handle.address().add(index, address, prefix_len).execute()`. Order is significant: the kernel assigns addresses in the order they are added, and the first address becomes the primary (source) address. Both IPv4 and IPv6 addresses are supported. Map-format addresses with `valid_lft`/`preferred_lft` have their `CacheInfo` attributes set on the request.
-   - `addresses` (replace): Existing addresses that carry lifetime attributes use `handle.address().add(...).replace()` semantics to update CacheInfo in-place.
-   - `addresses` (remove): For each removed address, `handle.address().del(msg).execute()`. Link-local IPv6 addresses (fe80::/10) are never removed.
-   - `routes` (add): For each new route, build a `RouteMessage` via `RouteMessageBuilder` with destination, gateway, metric, output interface, and optionally mtu (via `RouteMetric::Mtu`), table (via `table_id()`), and tos (via `header.tos`). The route is added with `NLM_F_APPEND` flag (equivalent to `ip route append`) so multiple routes with the same destination/metric can coexist.
-   - `routes` (remove): For each removed route, look up the route message and delete it via `handle.route().del(route_message).execute()`. Kernel-managed routes (protocol=kernel) are skipped during removal.
+   - `ipv4.addresses` / `ipv6.addresses` (add): For each new address within the respective sub-object, in the order they appear in the desired state list, `handle.address().add(index, address, prefix_len).execute()`. Order is significant: the kernel assigns addresses in the order they are added, and the first address becomes the primary (source) address. Map-format addresses with `valid_lft`/`preferred_lft` have their `CacheInfo` attributes set on the request.
+   - `ipv4.addresses` / `ipv6.addresses` (replace): Existing addresses that carry lifetime attributes use `handle.address().add(...).replace()` semantics to update CacheInfo in-place.
+   - `ipv4.addresses` / `ipv6.addresses` (remove): For each removed address, `handle.address().del(msg).execute()`. Link-local IPv6 addresses (fe80::/10) are never removed.
+   - `ipv4.routes` / `ipv6.routes` (add): For each new route, build a `RouteMessage` via `RouteMessageBuilder` with destination, gateway, metric, output interface, and optionally mtu (via `RouteMetric::Mtu`), table (via `table_id()`), and tos (via `header.tos`). The route is added with `NLM_F_APPEND` flag (equivalent to `ip route append`) so multiple routes with the same destination/metric can coexist.
+   - `ipv4.routes` / `ipv6.routes` (remove): For each removed route, look up the route message and delete it via `handle.route().del(route_message).execute()`. Kernel-managed routes (protocol=kernel) are skipped during removal.
+   - `ipv6.link_local`: Set `addr_gen_mode` via `/proc/sys/net/ipv6/conf/<iface>/addr_gen_mode` (0 for `"eui64"`, 1 for `"none"`). Must be set before the interface is brought UP, as the kernel generates the link-local address at UP time.
+   - `ipv6.dad_transmits`: Set via `/proc/sys/net/ipv6/conf/<iface>/dad_transmits`.
 3. Read-only fields (`carrier`, `mac`, `driver`, `dns_servers`) and read-only sub-objects (`ethernet`, `wifi`) in the diff are skipped. This is a defensive check — normally SPEC-203 excludes read-only fields from the diff.
 
 **Remove operation** (deconfigure an interface):
 1. Look up the interface index by name.
-2. Remove all addresses: iterate current addresses, delete each.
-3. Remove all routes associated with the interface.
-4. Set link down: `handle.link().change(LinkUnspec::new_with_index(index).down().build()).execute()`
-5. Note: physical interfaces are not deleted from the system -- only deconfigured. The "remove" operation removes the netfyr-managed configuration, not the hardware.
-
-Both address and route removal queries both IPv4 and IPv6 families.
+2. Remove all IPv4 addresses: iterate current IPv4 addresses, delete each.
+3. Remove all IPv4 routes associated with the interface.
+4. Remove all IPv6 addresses (except link-local fe80::/10): iterate current IPv6 addresses, delete each non-link-local.
+5. Remove all IPv6 routes associated with the interface.
+6. Set link down: `handle.link().change(LinkUnspec::new_with_index(index).down().build()).execute()`
+7. Note: physical interfaces are not deleted from the system -- only deconfigured. The "remove" operation removes the netfyr-managed configuration, not the hardware.
 
 ### dry_run implementation
 
@@ -76,9 +78,12 @@ Operations should be idempotent where possible:
 ### Ordering within a single entity
 
 When modifying an entity, field changes are applied in a specific order:
-1. Link-level changes first (mtu, enabled up/down).
-2. Address changes second. When replacing the address set: remove old addresses first (skipping link-local IPv6), then add new ones in desired order, then replace existing ones that carry lifetimes. This ensures the kernel's address list order matches YAML order, and the first address in the policy becomes the primary (source) address.
-3. Route changes last (since routes depend on addresses for next-hop resolution).
+1. IPv6 configuration first (`ipv6.link_local` to set `addr_gen_mode`, `ipv6.dad_transmits`). These must be set before the interface is brought UP so the kernel generates the correct link-local address.
+2. Link-level changes second (mtu, enabled up/down).
+3. IPv4 address changes. When replacing the address set: remove old addresses first, then add new ones in desired order, then replace existing ones that carry lifetimes.
+4. IPv4 route changes (since routes depend on addresses for next-hop resolution).
+5. IPv6 address changes. When replacing: remove old addresses first (skipping link-local fe80::/10), then add new ones in desired order, then replace existing ones that carry lifetimes.
+6. IPv6 route changes last.
 
 ## Depends on
 - SPEC-101 (NetworkBackend trait, ApplyReport, DryRunReport, StateDiff types)
@@ -106,33 +111,53 @@ Feature: Apply interface configuration via rtnetlink
     Then the ApplyReport has 1 succeeded operation
     And the system interface "eth0" now has mtu 9000
 
-  Scenario: Add an IP address to an ethernet interface
+  Scenario: Add an IPv4 address to an ethernet interface
     Given an ethernet interface "eth0" with no addresses
-    And a StateDiff with a Modify operation adding address "10.0.1.50/24"
+    And a StateDiff with a Modify operation adding ipv4.addresses "10.0.1.50/24"
     When apply is called with the diff
     Then the ApplyReport has 1 succeeded operation
-    And "eth0" now has address "10.0.1.50/24"
+    And "eth0" now has IPv4 address "10.0.1.50/24"
 
-  Scenario: Remove an IP address from an ethernet interface
+  Scenario: Add an IPv6 address to an ethernet interface
+    Given an ethernet interface "eth0" with no IPv6 addresses (except link-local)
+    And a StateDiff with a Modify operation adding ipv6.addresses "2001:db8::50/64"
+    When apply is called with the diff
+    Then the ApplyReport has 1 succeeded operation
+    And "eth0" now has IPv6 address "2001:db8::50/64"
+
+  Scenario: Remove an IPv4 address from an ethernet interface
     Given an ethernet interface "eth0" with address "10.0.1.50/24"
-    And a StateDiff with a Modify operation removing address "10.0.1.50/24"
+    And a StateDiff with a Modify operation removing ipv4.addresses "10.0.1.50/24"
     When apply is called with the diff
     Then the ApplyReport has 1 succeeded operation
     And "eth0" no longer has address "10.0.1.50/24"
 
-  Scenario: Add a route via an ethernet interface
-    Given an ethernet interface "eth0" with address "10.0.1.50/24"
-    And a StateDiff with a Modify operation adding route destination="0.0.0.0/0" gateway="10.0.1.1"
+  Scenario: Add an IPv4 route via an ethernet interface
+    Given an ethernet interface "eth0" with ipv4 address "10.0.1.50/24"
+    And a StateDiff with a Modify operation adding ipv4.routes destination="0.0.0.0/0" gateway="10.0.1.1"
     When apply is called
     Then the ApplyReport has 1 succeeded operation
-    And a default route via "10.0.1.1" exists on "eth0"
+    And a default IPv4 route via "10.0.1.1" exists on "eth0"
 
-  Scenario: Remove a route from an ethernet interface
-    Given a default route via "10.0.1.1" on "eth0"
-    And a StateDiff with a Modify operation removing that route
+  Scenario: Remove an IPv4 route from an ethernet interface
+    Given a default IPv4 route via "10.0.1.1" on "eth0"
+    And a StateDiff with a Modify operation removing that ipv4 route
     When apply is called
     Then the ApplyReport has 1 succeeded operation
-    And the default route via "10.0.1.1" no longer exists
+    And the default IPv4 route via "10.0.1.1" no longer exists
+
+  Scenario: Configure IPv6 link-local method
+    Given an ethernet interface "eth0" that is link-down
+    And a StateDiff with a Modify operation setting ipv6.link_local to "eui64"
+    When apply is called
+    Then addr_gen_mode for "eth0" is set to 0 (EUI-64)
+    And when "eth0" is brought up, a link-local address is generated from the MAC
+
+  Scenario: Configure IPv6 dad_transmits
+    Given an ethernet interface "eth0"
+    And a StateDiff with a Modify operation setting ipv6.dad_transmits to 3
+    When apply is called
+    Then /proc/sys/net/ipv6/conf/eth0/dad_transmits is set to 3
 
   Scenario: Modify operation skips read-only fields (defensive)
     Given a StateDiff with a Modify operation on "eth0" that includes field changes for "carrier" and "ethernet"
@@ -144,22 +169,22 @@ Feature: Apply interface configuration via rtnetlink
     # receive them.
 
   Scenario: Adding an already-existing address is idempotent
-    Given an ethernet interface "eth0" with address "10.0.1.50/24"
-    And a StateDiff with a Modify operation adding address "10.0.1.50/24"
+    Given an ethernet interface "eth0" with ipv4 address "10.0.1.50/24"
+    And a StateDiff with a Modify operation adding ipv4.addresses "10.0.1.50/24"
     When apply is called
     Then the operation is in the skipped list with reason "already present"
     And is_success() returns true (no failures)
 
   Scenario: Removing a non-existent address is idempotent
-    Given an ethernet interface "eth0" with no addresses
-    And a StateDiff with a Modify operation removing address "10.0.1.50/24"
+    Given an ethernet interface "eth0" with no ipv4 addresses
+    And a StateDiff with a Modify operation removing ipv4.addresses "10.0.1.50/24"
     When apply is called
     Then the operation is in the skipped list with reason "not present"
     And is_success() returns true (no failures)
 
   Scenario: Removing a non-existent route counts as success
-    Given an ethernet interface "eth0" with address "10.0.1.50/24" and no routes
-    And a StateDiff with a Modify operation removing route destination="10.0.0.0/24" gateway="10.0.1.1"
+    Given an ethernet interface "eth0" with ipv4 address "10.0.1.50/24" and no ipv4 routes
+    And a StateDiff with a Modify operation removing ipv4.routes destination="10.0.0.0/24" gateway="10.0.1.1"
     When apply is called
     Then the operation is in the succeeded list (not skipped or failed)
     And is_success() returns true
@@ -179,20 +204,23 @@ Feature: Apply interface configuration via rtnetlink
     And is_partial() returns true
 
   Scenario: Remove operation deconfigures but does not delete physical interface
-    Given an ethernet interface "eth0" with address "10.0.1.50/24" and default route
+    Given an ethernet interface "eth0" with ipv4 address "10.0.1.50/24", ipv6 address "2001:db8::1/64", and default routes
     And a StateDiff with a Remove operation for "eth0"
     When apply is called
-    Then all addresses are removed from "eth0"
-    And all routes through "eth0" are removed
+    Then all IPv4 addresses are removed from "eth0"
+    And all IPv6 addresses except link-local are removed from "eth0"
+    And all IPv4 and IPv6 routes through "eth0" are removed
     And "eth0" is set to link down
     And the interface "eth0" still exists in the system (not deleted)
 
   Scenario: Field changes within an entity are applied in correct order
     Given an ethernet interface "eth0" with mtu 1500 and no addresses
-    And a StateDiff with a Modify operation setting mtu=9000, adding address "10.0.1.50/24", and adding route "0.0.0.0/0 via 10.0.1.1"
+    And a StateDiff with a Modify operation setting mtu=9000, adding ipv4.addresses "10.0.1.50/24", ipv4.routes "0.0.0.0/0 via 10.0.1.1", ipv6.addresses "2001:db8::50/64", and ipv6.link_local "eui64"
     When apply is called
+    Then ipv6 config (link_local, dad_transmits) is set first
     Then mtu is set before addresses are added
-    And addresses are added before routes are added
+    And ipv4 addresses are added before ipv4 routes
+    And ipv6 addresses are added before ipv6 routes
     And all operations succeed
 
   Scenario: Dry-run reports planned changes without modifying the system
@@ -224,24 +252,35 @@ Feature: Integration tests for ethernet apply (shell scripts)
     When `netfyr apply policy.yaml` is run
     Then `ip link show veth-test0` shows mtu 1400
 
-  Scenario: Add and remove IP addresses in namespace
+  Scenario: Add and remove IPv4 addresses in namespace
     Given a namespace with a veth pair "veth-test0"/"veth-test1"
-    And a YAML policy adding address "10.99.0.1/24" to veth-test0
+    And a YAML policy adding ipv4 address "10.99.0.1/24" to veth-test0
     When `netfyr apply policy.yaml` is run
     Then `ip addr show veth-test0` includes "10.99.0.1/24"
     When a second policy without the address is applied
     Then "10.99.0.1/24" is no longer present on veth-test0
 
+  Scenario: Add and remove IPv6 addresses in namespace
+    Given a namespace with a veth pair "veth-test0"/"veth-test1"
+    And a YAML policy adding ipv6 address "2001:db8::1/64" to veth-test0
+    When `netfyr apply policy.yaml` is run
+    Then `ip -6 addr show veth-test0` includes "2001:db8::1/64"
+    When a second policy without the address is applied
+    Then "2001:db8::1/64" is no longer present on veth-test0
+    And the link-local address (fe80::/10) is still present
+
   Scenario: Add a route in namespace
     Given a namespace with a veth pair and veth-test0 at "10.99.0.1/24" link up
-    And a YAML policy adding route "10.100.0.0/24 via 10.99.0.2" to veth-test0
+    And a YAML policy adding ipv4 route "10.100.0.0/24 via 10.99.0.2" to veth-test0
     When `netfyr apply policy.yaml` is run
     Then `ip route` shows the route in the namespace routing table
 
-  Scenario: Full round-trip: apply then query
+  Scenario: Full round-trip: apply then query with ipv4/ipv6
     Given a namespace with a veth pair "veth-test0"/"veth-test1"
-    And a YAML policy setting mtu=1400 and address "10.99.0.1/24"
+    And a YAML policy setting mtu=1400, ipv4 address "10.99.0.1/24", and ipv6 address "2001:db8::1/64"
     When `netfyr apply policy.yaml` is run
     And `netfyr query --selector name=veth-test0` is run
-    Then the query output shows mtu=1400 and address "10.99.0.1/24"
+    Then the query output shows mtu=1400
+    And the ipv4 sub-object contains address "10.99.0.1/24"
+    And the ipv6 sub-object contains address "2001:db8::1/64"
 ```

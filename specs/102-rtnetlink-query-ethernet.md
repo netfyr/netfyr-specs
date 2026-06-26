@@ -43,9 +43,12 @@ The query result is a `StateSet` containing `State` entries that the CLI formats
   4. For each matching link, run technology detection to determine if the interface is ethernet or WiFi. Set the `type` field accordingly.
   5. For each matching link, extract common attributes into `State` fields.
   6. Populate the technology-specific sub-object: `ethernet:` (with `speed`) for ethernet interfaces, `wifi:` (with `mode`, `ssid`, `frequency`) for WiFi interfaces. Interfaces that match neither get no sub-object.
-  7. Use `handle.address().get().execute()` to dump all addresses (IPv4 and IPv6), match by interface index. The addresses are returned in the order reported by the kernel (which matches the order they were added).
-  8. Dump routes for both IPv4 (`AddressFamily::Inet`) and IPv6 (`AddressFamily::Inet6`), match by output interface index. Kernel-managed routes (protocol=kernel) are filtered out. The `protocol` field is stripped from the remaining routes so they match the desired state from policies.
-  9. Build and return `StateSet`.
+  7. Use `handle.address().get().execute()` to dump all addresses, match by interface index. Separate into IPv4 (`AddressFamily::Inet`) and IPv6 (`AddressFamily::Inet6`), populating `ipv4.addresses` and `ipv6.addresses` respectively. For IPv6 addresses, include DAD state from address flags (`IFA_F_TENTATIVE`, `IFA_F_DADFAILED`, `IFA_F_DEPRECATED`) as `dad_state` in the address map. The addresses within each family are returned in the order reported by the kernel.
+  8. Dump routes for both IPv4 (`AddressFamily::Inet`) and IPv6 (`AddressFamily::Inet6`), match by output interface index. Kernel-managed routes (protocol=kernel) are filtered out. The `protocol` field is stripped. IPv4 routes go to `ipv4.routes`, IPv6 routes go to `ipv6.routes`.
+  9. Populate `ipv6.link_local` based on the interface's `addr_gen_mode` (from `IFLA_INET6_ADDR_GEN_MODE` netlink attribute or `/proc/sys/net/ipv6/conf/<iface>/addr_gen_mode`): 0 → `"eui64"`, 1 → `"none"`.
+  10. Populate `ipv6.dad_transmits` from `/proc/sys/net/ipv6/conf/<iface>/dad_transmits`.
+  11. Populate `ipv4.dns_servers` and `ipv6.dns_servers` from system resolver (split by address family).
+  12. Build and return `StateSet`.
 
 ### Field mapping (netlink attributes to State fields)
 
@@ -60,8 +63,14 @@ The query result is a `StateSet` containing `State` entries that the CLI formats
 | `carrier` | `IFLA_CARRIER` from link message | bool (1 = up, 0 = down; absent defaults to false) |
 | `enabled` | `IFF_UP` flag from link header | bool; true if the interface is administratively up |
 | `driver` | `/sys/class/net/<name>/device/driver` symlink basename | String, e.g., `e1000`, `ixgbe`, `iwlwifi`; None for virtual interfaces |
-| `addresses` | From address dump (`RTM_GETADDR`), filtered by `ifa_index`, IPv4 and IPv6 | List of CIDR strings, e.g., `["10.0.1.50/24", "fe80::1/64"]`; order matches kernel addition order |
-| `routes` | From route dump (`RTM_GETROUTE`), filtered by `oif`, IPv4 and IPv6 | List of route objects with destination, gateway, metric, mtu, table, tos; kernel-managed routes (protocol=kernel) are excluded; the protocol field is stripped from output |
+| `ipv4.addresses` | From address dump (`RTM_GETADDR`), filtered by `ifa_index` and `AddressFamily::Inet` | List of CIDR strings, e.g., `["10.0.1.50/24"]`; order matches kernel addition order |
+| `ipv4.routes` | From route dump (`RTM_GETROUTE`), filtered by `oif` and `AddressFamily::Inet` | List of route objects; kernel-managed routes (protocol=kernel) excluded; protocol field stripped |
+| `ipv4.dns_servers` | From system resolver | List of IPv4 DNS server addresses |
+| `ipv6.addresses` | From address dump (`RTM_GETADDR`), filtered by `ifa_index` and `AddressFamily::Inet6` | List of address maps with CIDR and `dad_state`; e.g., `[{"address": "2001:db8::1/64", "dad_state": "preferred"}, {"address": "fe80::1/64", "dad_state": "preferred"}]` |
+| `ipv6.routes` | From route dump (`RTM_GETROUTE`), filtered by `oif` and `AddressFamily::Inet6` | List of route objects; kernel-managed routes excluded; protocol field stripped |
+| `ipv6.dns_servers` | From system resolver | List of IPv6 DNS server addresses |
+| `ipv6.link_local` | `IFLA_INET6_ADDR_GEN_MODE` or procfs | String: `"eui64"` (mode 0) or `"none"` (mode 1) |
+| `ipv6.dad_transmits` | `/proc/sys/net/ipv6/conf/<iface>/dad_transmits` | Integer, number of DAD NS probes |
 
 #### Ethernet sub-object fields
 
@@ -149,21 +158,36 @@ Feature: Query network interfaces via rtnetlink
     And the entity has selector name "eth0"
     And the entity has the correct mtu, mac, and carrier values for eth0
 
-  Scenario: Query interface includes IPv4 and IPv6 addresses
-    Given an ethernet interface "eth0" with addresses "10.0.1.50/24" and "fe80::1/64"
+  Scenario: Query interface separates IPv4 and IPv6 addresses into sub-objects
+    Given an ethernet interface "eth0" with addresses "10.0.1.50/24" and "fe80::1/64" and "2001:db8::1/64"
     When query is called for "eth0"
-    Then the entity's "addresses" field contains ["10.0.1.50/24", "fe80::1/64"]
-    And the addresses field has provenance KernelDefault
-    And the address order matches the order they were added to the kernel
+    Then the entity's "ipv4" sub-object contains addresses ["10.0.1.50/24"]
+    And the entity's "ipv6" sub-object contains addresses with entries for "fe80::1/64" and "2001:db8::1/64"
+    And each IPv6 address entry includes a "dad_state" field
+    And all address fields have provenance KernelDefault
 
-  Scenario: Query interface includes routes
-    Given an ethernet interface "eth0" with a default route via "10.0.1.1"
-    And a subnet route "10.0.1.0/24" directly connected
+  Scenario: Query interface separates IPv4 and IPv6 routes into sub-objects
+    Given an ethernet interface "eth0" with an IPv4 default route via "10.0.1.1" and an IPv6 default route via "fe80::gw"
     When query is called for "eth0"
-    Then the entity's "routes" field contains the default route (non-kernel routes only)
-    And each route has destination, gateway (if applicable), metric, and optionally mtu, table, tos fields
-    And kernel-managed routes (protocol=kernel) are excluded
+    Then the entity's "ipv4.routes" contains the IPv4 default route
+    And the entity's "ipv6.routes" contains the IPv6 default route
+    And kernel-managed routes (protocol=kernel) are excluded from both
     And the protocol field is stripped from all returned routes
+
+  Scenario: Query reports IPv6 DAD state on addresses
+    Given an ethernet interface "eth0" with an IPv6 address "2001:db8::1/64" that has completed DAD
+    When query is called for "eth0"
+    Then the ipv6.addresses entry for "2001:db8::1/64" has dad_state "preferred"
+
+  Scenario: Query reports IPv6 link_local method
+    Given an ethernet interface "eth0" with addr_gen_mode 0 (EUI-64)
+    When query is called for "eth0"
+    Then the entity's "ipv6.link_local" field is "eui64"
+
+  Scenario: Query reports IPv6 dad_transmits
+    Given an ethernet interface "eth0" with /proc/sys/net/ipv6/conf/eth0/dad_transmits = 1
+    When query is called for "eth0"
+    Then the entity's "ipv6.dad_transmits" field is 1
 
   Scenario: All queried fields have KernelDefault provenance
     Given an ethernet interface "eth0" with mtu 1500
@@ -240,11 +264,13 @@ Feature: Query network interfaces via rtnetlink
     And "wlan0" has type "wifi" with a wifi sub-object
 
 Feature: Integration tests for network interface query (shell scripts)
-  Scenario: Query veth interface in namespace
+  Scenario: Query veth interface in namespace shows ipv4/ipv6 sub-objects
     Given a shell script running inside `unshare --user --net`
     And a veth pair "veth-test0"/"veth-test1" with "veth-test0" at mtu 1400 and address "10.99.0.1/24"
     When `netfyr query --selector name=veth-test0` is run
-    Then the output shows veth-test0 with mtu=1400 and address 10.99.0.1/24
+    Then the output shows veth-test0 with mtu=1400
+    And the output contains an "ipv4:" sub-object with address 10.99.0.1/24
+    And the output contains an "ipv6:" sub-object with link-local address and dad_state
 
   Scenario: Query returns both ends of a veth pair
     Given a namespace with a veth pair "veth-a"/"veth-b"

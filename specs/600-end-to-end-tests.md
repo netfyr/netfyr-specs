@@ -67,6 +67,32 @@ Simulates a system with a DHCP-configured interface alongside a statically confi
 9. Set `NETFYR_JOURNAL_DIR` to a temp directory (or ensure it was set before step 4).
 10. Run `netfyr history -n 5` and verify that a DHCP lease entry shows `dhcp-acquire` in the TRIGGER column.
 
+### Test scenario 3: Dual-stack DHCP + SLAAC coexistence (`600-e2e-dual-stack.sh`)
+Simulates a dual-stack system with DHCPv4, SLAAC, and a static IPv6 address on the same interface:
+1. Create a veth pair: `veth-ds0`/`veth-ds1`.
+2. Configure `veth-ds1` with an IPv4 address (`10.99.1.1/24`) and an IPv6 address (`2001:db8::1/64`).
+3. Start dnsmasq on `veth-ds1` serving DHCPv4 (`10.99.1.100-10.99.1.200`) and enabling Router Advertisements (for SLAAC).
+4. Write three policies for `veth-ds0`: a DHCPv4 policy, a SLAAC policy, and a static policy setting `ipv6.dad_transmits: 1` and `ipv6.link_local: eui64`.
+5. Start the daemon and apply all three policies.
+6. Wait for the DHCPv4 lease and a SLAAC address to appear (poll up to 15 s).
+7. Verify `veth-ds0` has an IPv4 address in the `10.99.1.0/24` range (from DHCPv4).
+8. Verify `veth-ds0` has an IPv6 address in the `2001:db8::/64` range (from SLAAC).
+9. Verify `veth-ds0` has a link-local address (fe80::/10).
+10. Run `netfyr query -s name=veth-ds0 -o json` and verify both `ipv4.addresses` and `ipv6.addresses` are populated.
+11. Run `netfyr history -n 10` and verify entries for both DHCP and SLAAC events.
+
+### Test scenario 4: DHCPv6 stateless + SLAAC coexistence (`600-e2e-slaac-dhcpv6.sh`)
+Simulates a common IPv6 deployment where SLAAC provides addresses and DHCPv6 stateless provides DNS:
+1. Create a veth pair: `veth-v6-0`/`veth-v6-1`.
+2. Configure `veth-v6-1` with an IPv6 address (`2001:db8::1/64`).
+3. Start dnsmasq on `veth-v6-1` with RA enabled (for SLAAC prefixes) and DHCPv6 stateless mode (providing DNS options).
+4. Write two policies for `veth-v6-0`: a SLAAC policy and a DHCPv6 stateless policy.
+5. Start the daemon and apply both policies.
+6. Wait for a SLAAC address and DHCPv6 options (poll up to 15 s).
+7. Verify `veth-v6-0` has an IPv6 address in the `2001:db8::/64` range (from SLAAC).
+8. Verify `netfyr query -s name=veth-v6-0 -o json` shows `ipv6.dns_servers` (from DHCPv6 stateless).
+9. Verify the SLAAC and DHCPv6 produced states are merged correctly: addresses from SLAAC, DNS from DHCPv6.
+
 ## Depends on
 - SPEC-001 (test infrastructure, helpers.sh, Makefile)
 - SPEC-010 (daemon test harness)
@@ -76,8 +102,10 @@ Simulates a system with a DHCP-configured interface alongside a statically confi
 - SPEC-302 (CLI query -- used for verification)
 - SPEC-351 (journal infrastructure -- needed for journal verification)
 - SPEC-352 (history CLI -- needed for history verification)
-- SPEC-401 (DHCP factory -- needed for DHCP side of the test)
+- SPEC-401 (DHCPv4 factory -- needed for DHCPv4 side of dual-stack test)
 - SPEC-403 (daemon -- needed for daemon-mode testing)
+- SPEC-410 (SLAAC factory -- needed for SLAAC side of IPv6 tests)
+- SPEC-411 (DHCPv6 factory -- needed for DHCPv6 side of IPv6 tests)
 
 ## Integration test infrastructure
 This story produces only shell test scripts -- no Rust code. All tests are shell scripts in `tests/`.
@@ -101,8 +129,29 @@ Feature: End-to-end DHCP and static coexistence
     And the daemon is running
     And a static policy for veth-static0 and a DHCP policy for veth-dhcp0
     When both policies are applied
-    Then veth-static0 has mtu=1400 and address 10.99.0.1/24
-    And veth-dhcp0 has an address in the 10.99.1.0/24 range
+    Then veth-static0 has mtu=1400 and ipv4.addresses containing 10.99.0.1/24
+    And veth-dhcp0 has an ipv4 address in the 10.99.1.0/24 range
     And neither interface's configuration is affected by the other
     And `netfyr history` shows a DHCP lease entry with TRIGGER "dhcp-acquire"
+
+Feature: End-to-end dual-stack DHCPv4 + SLAAC coexistence
+  Scenario: DHCPv4 and SLAAC on the same interface produce merged ipv4/ipv6 state
+    Given a namespace with a veth pair and dnsmasq providing DHCPv4 and RAs
+    And the daemon is running
+    And a DHCPv4 policy, a SLAAC policy, and a static IPv6 config policy for veth-ds0
+    When all three policies are applied
+    Then veth-ds0 has an ipv4 address from DHCPv4
+    And veth-ds0 has an ipv6 address from SLAAC in the 2001:db8::/64 range
+    And veth-ds0 has a link-local address
+    And `netfyr query` shows both ipv4.addresses and ipv6.addresses populated
+
+Feature: End-to-end SLAAC + DHCPv6 stateless coexistence
+  Scenario: SLAAC provides addresses while DHCPv6 stateless provides DNS
+    Given a namespace with a veth pair and dnsmasq providing RAs and DHCPv6 stateless
+    And the daemon is running
+    And a SLAAC policy and a DHCPv6 stateless policy for veth-v6-0
+    When both policies are applied
+    Then veth-v6-0 has an ipv6 address from SLAAC
+    And `netfyr query` shows ipv6.dns_servers from DHCPv6 stateless
+    And the SLAAC and DHCPv6 produced states are merged: addresses from SLAAC, DNS from DHCPv6
 ```

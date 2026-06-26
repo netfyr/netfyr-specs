@@ -21,8 +21,8 @@ Optional: `## Verification`, `## User interaction`, `## Integration test infrast
 | 0xx | State types, YAML, schema, policy wrapping, test infrastructure | 001-workspace-setup, 010-daemon-test-harness, 002-008 |
 | 1xx | Backend (rtnetlink, DHCP) | 101-backend-trait, 102-query, 103-apply |
 | 2xx | Reconciliation (merge, conflicts, diff) | 201-203 |
-| 3xx | CLI and user features (apply, query, history, revert, journal) | 301-354 |
-| 4xx | Daemon, factories, varlink, policy store, socket auth | 401-406 |
+| 3xx | CLI and user features (apply, query, history, revert, journal) | 301-356 |
+| 4xx | Daemon, factories, varlink, policy store, socket auth, SLAAC, DHCPv6 | 401-411 |
 | 5xx | Packaging and documentation | 501-505 |
 | 6xx | Cross-cutting integration tests | 600 |
 
@@ -48,7 +48,7 @@ All integration tests follow a strict **no-skip policy**: if a prerequisite is m
 | netfyr-reconcile | 201-203 | Merge, conflict detection, diff generation |
 | netfyr-journal | 351 | Journal infrastructure |
 | netfyr-cli | 301, 302, 352, 354, 355, 356 | CLI subcommands (apply, query, history, revert, diagnose, show) |
-| netfyr-daemon | 353, 401-406 | Daemon, DHCPv4 factory, policy store, varlink, socket auth |
+| netfyr-daemon | 353, 401-411 | Daemon, DHCPv4/DHCPv6/SLAAC factories, policy store, varlink, socket auth |
 | netfyr-varlink | 404 | Varlink protocol definitions |
 | netfyr-test-utils | 600 | Network namespace and dnsmasq test helpers |
 | xtask | 501 | Build-time tasks: man page generation |
@@ -57,7 +57,9 @@ All integration tests follow a strict **no-skip policy**: if a prerequisite is m
 
 Fields marked `x-netfyr-writable: false` in the JSON schema. These appear in query results but are excluded from diffs and cannot be set by policies.
 
-Common (all entity types): `type`, `mac`, `carrier`, `driver`, `name`, `dns_servers`.
+Common (all entity types): `type`, `mac`, `carrier`, `driver`, `name`.
+IPv4 sub-object read-only: `ipv4.dns_servers`.
+IPv6 sub-object read-only: `ipv6.dns_servers`, `ipv6.dns_search`, `ipv6.nat64_prefix`.
 Ethernet-specific: `ethernet` sub-object (contains `speed`).
 WiFi-specific: `wifi` sub-object (contains `mode`, `ssid`, `frequency`).
 

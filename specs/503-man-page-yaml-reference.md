@@ -71,8 +71,9 @@ BARE STATE FORMAT
            selector:
              name: eth0
            mtu: 1500
-           addresses:
-             - 10.0.1.50/24
+           ipv4:
+             addresses:
+               - 10.0.1.50/24
 
 POLICY FORMAT
        A YAML document with kind: policy. Provides explicit control over
@@ -87,7 +88,12 @@ POLICY FORMAT
                provenance tracking.
 
            factory (string, required)
-               Factory type. One of: "static", "dhcpv4".
+               Factory type. One of: "static", "dhcpv4", "dhcpv6",
+               "slaac".
+
+           mode (string, optional)
+               Factory-specific mode. For dhcpv6: "stateful" (default)
+               or "stateless". Ignored for other factory types.
 
            priority (integer, optional, default: 100)
                Numeric priority for field-level conflict resolution.
@@ -118,8 +124,12 @@ POLICY FORMAT
              name: eth0
            state:
              mtu: 9000
-             addresses:
-               - 10.0.1.50/24
+             ipv4:
+               addresses:
+                 - 10.0.1.50/24
+             ipv6:
+               addresses:
+                 - 2001:db8::50/64
 
        Example (static, multiple states):
            kind: policy
@@ -130,13 +140,36 @@ POLICY FORMAT
              name: eth0
            states:
              - mtu: 9000
-               addresses:
-                 - 10.0.1.50/24
+               ipv4:
+                 addresses:
+                   - 10.0.1.50/24
 
        Example (dhcpv4):
            kind: policy
            name: eth0-dhcp
            factory: dhcpv4
+           selector:
+             name: eth0
+
+       Example (dhcpv6, stateful):
+           kind: policy
+           name: eth0-dhcpv6
+           factory: dhcpv6
+           selector:
+             name: eth0
+
+       Example (dhcpv6, stateless):
+           kind: policy
+           name: eth0-dhcpv6-info
+           factory: dhcpv6
+           mode: stateless
+           selector:
+             name: eth0
+
+       Example (slaac):
+           kind: policy
+           name: eth0-slaac
+           factory: slaac
            selector:
              name: eth0
 
@@ -185,22 +218,51 @@ FIELDS
        the state: mapping of an explicit policy. The available fields
        depend on the entity type.
 
-       Ethernet fields:
+       Ethernet fields (top level):
            mtu (integer)
                Maximum transmission unit.
 
-           addresses (sequence of strings)
+           enabled (boolean)
+               Administrative state.
+
+       Ethernet fields (ipv4 sub-object):
+           ipv4 (mapping, optional, keep-when-absent)
+               IPv4 configuration. Omitting ipv4 entirely means
+               "don't touch IPv4 config". An explicit empty mapping
+               (ipv4: {}) means "manage IPv4, remove unspecified".
+
+           ipv4.addresses (sequence of strings)
                IPv4 addresses in CIDR notation (e.g., "10.0.1.50/24").
                Order is preserved: the first address becomes the primary
                (source) address. Duplicate addresses are rejected.
-               IPv6 is not supported.
 
-           routes (sequence of mappings)
+           ipv4.routes (sequence of mappings)
                Each route has: destination (CIDR string), gateway (IP
                string), and optionally metric (integer).
 
-           state (string)
-               Administrative state: "up" or "down".
+       Ethernet fields (ipv6 sub-object):
+           ipv6 (mapping, optional, keep-when-absent)
+               IPv6 configuration. Omitting ipv6 entirely means
+               "don't touch IPv6 config". An explicit empty mapping
+               (ipv6: {}) means "manage IPv6, remove unspecified".
+
+           ipv6.addresses (sequence of strings or mappings)
+               IPv6 addresses in CIDR notation (e.g.,
+               "2001:db8::1/64"). May also be given as mappings
+               with address, valid_lft, and preferred_lft fields.
+
+           ipv6.routes (sequence of mappings)
+               Each route has: destination (IPv6 CIDR string), gateway
+               (IPv6 address string), and optionally metric (integer).
+
+           ipv6.link_local (string, optional, keep-when-absent)
+               Link-local address generation mode: "eui64" (default) or
+               "none". Controls the kernel's addr_gen_mode. Must be set
+               before the interface is brought up.
+
+           ipv6.dad_transmits (integer, optional, keep-when-absent)
+               Number of DAD (Duplicate Address Detection) probes to
+               send. 0 disables DAD. Default: kernel default (usually 1).
 
 VALUE TYPES
        YAML scalars are mapped to netfyr types as follows:
@@ -208,15 +270,17 @@ VALUE TYPES
            YAML boolean           netfyr Bool
            YAML integer >= 0      netfyr U64
            YAML integer < 0       netfyr I64
-           YAML string "a.b.c.d"  netfyr IpAddr (if valid IPv4)
-           YAML string "a.b/n"    netfyr IpNetwork (if valid IPv4 CIDR)
+           YAML string "a.b.c.d"  netfyr IpAddr (if valid IPv4 or IPv6)
+           YAML string "::1"      netfyr IpAddr (if valid IPv6)
+           YAML string "a.b/n"    netfyr IpNetwork (if valid CIDR)
+           YAML string "::/n"     netfyr IpNetwork (if valid IPv6 CIDR)
            YAML string (other)    netfyr String
            YAML sequence          netfyr List
            YAML mapping           netfyr Map
 
-       IPv6 addresses are not supported. Strings containing IPv6
-       addresses (e.g., "fe80::1") are treated as plain strings and
-       will fail schema validation if used in address fields.
+       Both IPv4 and IPv6 addresses are supported. The deserializer
+       tries IpNetwork first (CIDR with prefix length), then IpAddr
+       (bare address), then falls back to String.
 
 FILES
        /etc/netfyr/policies/
@@ -269,8 +333,8 @@ Feature: YAML reference man page
 
   Scenario: Policy format is documented
     Given the man page is rendered
-    Then the POLICY FORMAT section describes kind, name, factory, priority, selector, state, and states
-    And it includes examples for both static and dhcpv4 factories
+    Then the POLICY FORMAT section describes kind, name, factory, mode, priority, selector, state, and states
+    And it includes examples for static, dhcpv4, dhcpv6, and slaac factories
 
   Scenario: Multi-document files are documented
     Given the man page is rendered
@@ -283,11 +347,12 @@ Feature: YAML reference man page
 
   Scenario: All ethernet fields are documented
     Given the man page is rendered
-    Then the FIELDS section lists mtu, addresses, routes, and state
+    Then the FIELDS section lists mtu, enabled, ipv4 (addresses, routes), and ipv6 (addresses, routes, link_local, dad_transmits)
 
   Scenario: Factory types are documented
     Given the man page is rendered
-    Then the POLICY FORMAT section documents "static" and "dhcpv4" factory types
+    Then the POLICY FORMAT section documents "static", "dhcpv4", "dhcpv6", and "slaac" factory types
+    And documents the "mode" field for dhcpv6 (stateful/stateless)
 
   Scenario: Value type mapping is documented
     Given the man page is rendered

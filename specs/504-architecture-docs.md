@@ -72,8 +72,16 @@ Contains Mermaid `sequenceDiagram` diagrams for five workflows:
    enters event loop with parallel Varlink, netlink monitor, and DHCP
    event handling.
 
-6. **DHCP lease lifecycle** — DHCP discovery/offer/request/ack flow,
+6. **DHCPv4 lease lifecycle** — DHCP discovery/offer/request/ack flow,
    lease-to-state conversion, and renewal loop.
+
+7. **SLAAC lifecycle** — RA reception, prefix processing, EUI-64
+   address generation, RDNSS/DNSSL/PREF64 extraction, and lifetime
+   management.
+
+8. **DHCPv6 lifecycle** — Stateful (Solicit/Advertise/Request/Reply/
+   Renew/Rebind) and stateless (Information-Request/Reply) flows,
+   link-local prerequisite, and DUID management.
 
 ## Depends on
 
@@ -101,7 +109,9 @@ Feature: Architecture documentation
     And it contains a sequence diagram for query
     And it contains a sequence diagram for revert
     And it contains a sequence diagram for daemon startup
-    And it contains a sequence diagram for DHCP lease lifecycle
+    And it contains a sequence diagram for DHCPv4 lease lifecycle
+    And it contains a sequence diagram for SLAAC lifecycle
+    And it contains a sequence diagram for DHCPv6 lifecycle
 
   Scenario: Diagrams reference all workspace crates
     Given docs/architecture.md

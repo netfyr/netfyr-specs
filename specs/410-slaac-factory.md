@@ -1,33 +1,37 @@
-# SPEC-410: SLAAC Factory
+# SPEC-410: IPv6 Autoconfiguration Factory — SLAAC Core
 
 ## What
-Implement a SLAAC (Stateless Address Autoconfiguration) factory in the `netfyr-daemon` crate. This factory performs userspace Router Advertisement (RA) processing on the interface identified by the policy's selector. It listens for RAs, parses all options (prefix information, RDNSS, DNSSL, PREF64, route information), generates SLAAC addresses from advertised prefixes using EUI-64, and produces an `State` containing the acquired configuration. On RA updates (new prefixes, lifetime changes, prefix deprecation), the factory notifies the daemon to trigger re-reconciliation.
+Implement the SLAAC core of the `ipv6auto` factory in the `netfyr-daemon` crate. This factory performs userspace Router Advertisement (RA) processing on the interface identified by the policy's selector. It listens for RAs, parses all options (prefix information, RDNSS, DNSSL, PREF64, route information), generates SLAAC addresses from advertised prefixes using EUI-64, and produces a `State` containing the acquired configuration. On RA updates (new prefixes, lifetime changes, prefix deprecation), the factory notifies the daemon to trigger re-reconciliation.
+
+The factory also parses RA M/O flags and reports them to the daemon via `FactoryEvent`. When DHCPv6 support is added (SPEC-412), the daemon uses these flags to start/stop the DHCPv6 client (SPEC-411) within the ipv6auto factory. In this spec, the M/O flags are parsed and reported but DHCPv6 is not yet integrated.
 
 Kernel RA processing is disabled (`accept_ra=0`, `autoconf=0`) on managed interfaces; netfyr handles all RA processing in userspace. This is necessary because the kernel does not expose all RA option data (RDNSS, DNSSL, PREF64) to userspace in a structured way.
 
-The SLAAC factory only runs inside the daemon -- the CLI cannot run SLAAC directly.
+The ipv6auto factory only runs inside the daemon -- the CLI cannot run ipv6auto directly.
 
 ## Why
-IPv6 networks rely on Router Advertisements for automatic address configuration, DNS discovery, and routing information. While the kernel can handle basic SLAAC (prefix-based address generation), it does not expose the full set of RA options to userspace. Information like RDNSS (RFC 8106), DNSSL (RFC 8106), PREF64/NAT64 prefix (RFC 8781), and Route Information (RFC 4191) is critical for complete network configuration but is either not processed by the kernel or not accessible through standard interfaces.
+IPv6 networks rely on Router Advertisements for automatic address configuration, DNS discovery, and routing information. In a real IPv6 deployment, the user does not choose between SLAAC and DHCPv6 -- the router decides via M/O flags in RAs. The `ipv6auto` factory models this correctly: a single factory handles all IPv6 autoconfiguration, starting with SLAAC (this spec) and conditionally adding DHCPv6 based on RA flags (SPEC-412).
 
-By processing RAs in userspace, netfyr gains full visibility into all RA-carried configuration. This allows it to populate DNS servers, search domains, NAT64 prefixes, and additional routes -- information that would otherwise require separate tools or manual configuration. The factory model ensures SLAAC-acquired configuration participates in the same reconciliation and conflict resolution as static and DHCPv4 configuration.
+While the kernel can handle basic SLAAC (prefix-based address generation), it does not expose the full set of RA options to userspace. Information like RDNSS (RFC 8106), DNSSL (RFC 8106), PREF64/NAT64 prefix (RFC 8781), and Route Information (RFC 4191) is critical for complete network configuration but is either not processed by the kernel or not accessible through standard interfaces.
+
+By processing RAs in userspace, netfyr gains full visibility into all RA-carried configuration. This allows it to populate DNS servers, search domains, NAT64 prefixes, and additional routes -- information that would otherwise require separate tools or manual configuration. The factory model ensures autoconfiguration-acquired state participates in the same reconciliation and conflict resolution as static and DHCPv4 configuration.
 
 ## User interaction
-Users define a SLAAC policy in YAML:
+Users define an ipv6auto policy in YAML:
 
 ```yaml
 kind: policy
-name: eth0-slaac
-factory: slaac
+name: eth0-ipv6
+factory: ipv6auto
 selector:
   name: eth0
 ```
 
-This is the complete configuration -- zero additional options. The factory acquires addresses and configuration from Router Advertisements automatically. The policy is submitted to the daemon via `netfyr apply`:
+This is the complete configuration -- zero additional options. The factory acquires addresses and configuration from Router Advertisements automatically. If the router's RA sets M or O flags, the factory will also start DHCPv6 (once SPEC-412 is implemented). The policy is submitted to the daemon via `netfyr apply`:
 
 ```bash
-# Submit SLAAC policy (daemon must be running)
-netfyr apply /etc/netfyr/policies/eth0-slaac.yaml
+# Submit ipv6auto policy (daemon must be running)
+netfyr apply /etc/netfyr/policies/eth0-ipv6.yaml
 
 # Verify acquired state
 netfyr query --selector name=eth0
@@ -35,13 +39,13 @@ netfyr query --selector name=eth0
 
 If the daemon is not running, `netfyr apply` fails with a clear error:
 ```
-Error: policy "eth0-slaac" uses factory "slaac" which requires the netfyr daemon.
+Error: policy "eth0-ipv6" uses factory "ipv6auto" which requires the netfyr daemon.
 Start the daemon with: systemctl start netfyr
 ```
 
 ## Implementation details
 - Crate: `netfyr-daemon`
-- Files: `src/slaac/mod.rs`, `src/slaac/ra.rs`, `src/slaac/address.rs`
+- Files: `src/ipv6auto/mod.rs`, `src/ipv6auto/ra.rs`, `src/ipv6auto/address.rs`
 - Dependencies (external crates): `socket2` (ICMPv6 raw socket construction), `tokio` (async runtime)
 
 ### Startup sequence
@@ -99,7 +103,7 @@ If DAD fails on a SLAAC-generated address (`IFA_F_DADFAILED`), the factory remov
 ### Factory interface
 
 ```rust
-pub struct SlaacFactory {
+pub struct Ipv6AutoFactory {
     interface: String,
     state_tx: mpsc::Sender<FactoryEvent>,
     prefixes: HashMap<Ipv6Network, PrefixState>,
@@ -107,6 +111,7 @@ pub struct SlaacFactory {
     dnssl: Vec<DnsslEntry>,
     pref64: Option<Pref64Entry>,
     routers: HashMap<Ipv6Addr, RouterState>,
+    last_mo_flags: (bool, bool),
 }
 
 struct PrefixState {
@@ -142,8 +147,8 @@ struct RouterState {
     received_at: Instant,
 }
 
-impl SlaacFactory {
-    /// Start the SLAAC factory on the given interface.
+impl Ipv6AutoFactory {
+    /// Start the ipv6auto factory on the given interface.
     /// Returns immediately; RA processing runs asynchronously.
     /// Sends FactoryEvent messages via state_tx when state changes.
     pub async fn start(
@@ -153,8 +158,8 @@ impl SlaacFactory {
         state_tx: mpsc::Sender<FactoryEvent>,
     ) -> Result<Self>;
 
-    /// Stop the factory. Does not send any messages to routers
-    /// (SLAAC has no release mechanism unlike DHCP).
+    /// Stop the factory. Stops any running DHCPv6 client (SPEC-412)
+    /// and ceases RA processing.
     pub async fn stop(&mut self) -> Result<()>;
 
     /// Get the current produced state.
@@ -189,7 +194,7 @@ fn pending_state(interface: &str, policy_name: &str, priority: u32) -> State {
 When an RA is received and addresses are generated, the factory produces a state containing all acquired configuration within the `ipv6` sub-object:
 
 ```rust
-fn ra_to_state(factory: &SlaacFactory, interface: &str, policy_name: &str, priority: u32) -> State {
+fn ra_to_state(factory: &Ipv6AutoFactory, interface: &str, policy_name: &str, priority: u32) -> State {
     let mut fields = IndexMap::new();
 
     // Interface must stay up
@@ -310,61 +315,66 @@ When a new RA is received from a known router:
 
 ### M/O flags
 
-The M (Managed) and O (Other) flags in the RA header are informational hints to the host:
-- **M flag**: suggests using DHCPv6 stateful (IA_NA) for address assignment.
-- **O flag**: suggests using DHCPv6 stateless for other configuration (DNS, NTP, etc.).
+The M (Managed) and O (Other) flags in the RA header indicate which DHCPv6 mode the router expects clients to use:
+- **M flag** (Managed Address Configuration): the router expects hosts to use DHCPv6 stateful (IA_NA) for address assignment. Per RFC 4861, M implies O.
+- **O flag** (Other Configuration): the router expects hosts to use DHCPv6 stateless for other configuration (DNS, NTP, etc.).
 
-The SLAAC factory logs these flags at info level when they change but does not automatically start DHCPv6. The user must configure a separate DHCPv6 policy (SPEC-411) if they want DHCPv6. The flags are available in the query output for diagnostic purposes.
+When the factory detects a change in M/O flags (compared to the last RA from the same router), it sends a `FactoryEvent::Ipv6AutoFlags { m: bool, o: bool }` event to the daemon. The daemon uses these flags to start or stop the DHCPv6 client within the ipv6auto factory (SPEC-412). In this spec (SPEC-410), the factory parses and reports the flags but DHCPv6 is not yet integrated -- the daemon logs the event.
+
+The `last_mo_flags` field in `Ipv6AutoFactory` tracks the most recent M/O flag values to avoid sending duplicate events. On the first RA, the event is always sent.
 
 ### Factory events
 
-Uses the same `FactoryEvent` enum as DHCPv4 (SPEC-401):
+Uses the same `FactoryEvent` enum as DHCPv4 (SPEC-401), plus a new variant:
 - `LeaseAcquired`: sent when the first SLAAC address is generated and DAD completes
 - `LeaseRenewed`: sent when the produced state changes (new RA, lifetime update, prefix change)
 - `LeaseExpired`: sent when all prefixes and routers have expired (no more SLAAC configuration available)
+- `Ipv6AutoFlags { m: bool, o: bool }`: sent when M/O flags change in an RA (SPEC-412 uses this to start/stop DHCPv6)
 - `Error`: sent on DAD failure, socket errors, or other problems
 
 ### Interaction with daemon
 
-The daemon manages the SLAAC factory lifecycle identically to DHCPv4:
-1. When a SLAAC policy is submitted, the daemon starts a `SlaacFactory` for that policy.
+The daemon manages the ipv6auto factory lifecycle identically to DHCPv4:
+1. When an ipv6auto policy is submitted, the daemon starts an `Ipv6AutoFactory` for that policy.
 2. The factory sends `FactoryEvent` messages on a channel the daemon monitors.
 3. On `LeaseAcquired` or `LeaseRenewed`, the daemon updates the policy's produced state and triggers re-reconciliation.
 4. On `LeaseExpired`, the daemon removes the policy's produced state and triggers re-reconciliation.
-5. When a policy is removed, the daemon calls `factory.stop()`.
+5. On `Ipv6AutoFlags`, the daemon logs the event (DHCPv6 integration is added in SPEC-412).
+6. When a policy is removed, the daemon calls `factory.stop()`.
 
 ### Error handling
 
 - Interface not found: `FactoryEvent::Error` with "interface not found" message.
 - Link-local DAD failure: `FactoryEvent::Error` with "link-local DAD failed" message. Factory retries after a delay.
-- SLAAC address DAD failure: `FactoryEvent::Error` with "SLAAC address DAD failed for <address>" message. The specific prefix is marked as failed; other prefixes continue working.
+- SLAAC address DAD failure: `FactoryEvent::Error` with "ipv6auto: SLAAC address DAD failed for <address>" message. The specific prefix is marked as failed; other prefixes continue working.
 - No RA received (timeout): `FactoryEvent::Error` with "no Router Advertisement received" message. Factory continues listening (routers may appear later). Sends periodic Router Solicitations with exponential backoff (initial 4s, max 3600s, per RFC 4861 Section 6.3.7).
 - Socket errors: `FactoryEvent::Error`. Factory retries with backoff.
 
 ## Depends on
 - SPEC-002 (State, FieldValue types with IPv6 support)
 - SPEC-006 (Entity schema with ipv6 sub-object)
-- SPEC-007 (Policy types -- SLAAC factory type)
+- SPEC-007 (Policy types -- ipv6auto factory type)
 - SPEC-010 (daemon test harness)
 - SPEC-101 (Backend trait)
 - SPEC-102 (rtnetlink query for address flag monitoring)
 - SPEC-103 (rtnetlink apply for address management and procfs configuration)
 
 ## Integration test infrastructure
-Integration tests are shell scripts in `tests/`. Each script uses `unshare --user --net` to create an unprivileged network namespace, sets up a veth pair, runs a minimal RA sender on one end (using `radvd` or a custom script sending raw ICMPv6), submits a SLAAC policy via `netfyr apply`, and verifies the acquired addresses and routes with `ip` commands. No root required.
+Integration tests are shell scripts in `tests/`. Each script uses `unshare --user --net` to create an unprivileged network namespace, sets up a veth pair, runs a minimal RA sender on one end (using `radvd` or a custom script sending raw ICMPv6), submits an ipv6auto policy via `netfyr apply`, and verifies the acquired addresses and routes with `ip` commands. No root required.
 
-### SLAAC test topology
+### ipv6auto test topology
 
-SLAAC tests use a veth pair inside a single user namespace: `veth-slaac0` (client side) ↔ `veth-slaac1` (router side). A Router Advertisement sender runs on `veth-slaac1` and the netfyr SLAAC factory runs on `veth-slaac0`.
+Tests use a veth pair inside a single user namespace: `veth-v6-0` (client side) ↔ `veth-v6-1` (router side). A Router Advertisement sender runs on `veth-v6-1` and the netfyr ipv6auto factory runs on `veth-v6-0`.
 
 The RA sender can be:
 - `radvd` configured with the appropriate prefix and options
+- `dnsmasq` with `--enable-ra` (also useful for SPEC-412 DHCPv6 integration tests)
 - A minimal script using `ndisc6` tools (`rdisc6`) or a raw ICMPv6 sender
 
 Shell test script rules (from SPEC-001):
 - **Naming**: `410-description.sh` — the Makefile discovers tests via `tests/[0-9]*.sh`.
-- **No skip**: if a prerequisite is missing (binary, `unshare`, `radvd`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
-- **Binary path**: locate binaries via `SCRIPT_DIR/../target/debug/netfyr` and `SCRIPT_DIR/../target/debug/netfyr-daemon` (overridable with `NETFYR_BIN` and `NETFYR_DAEMON_BIN` env vars).
+- **No skip**: if a prerequisite is missing (binary, `unshare`, `radvd`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
+- **Binary path**: locate binaries via `require_binaries` from SPEC-010 helpers.
 - **Helpers**: source `tests/helpers.sh`.
 
 ## Verification
@@ -372,9 +382,9 @@ In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=
 
 ## Acceptance criteria
 ```gherkin
-Feature: SLAAC factory
+Feature: ipv6auto factory — SLAAC core
   Scenario: Factory acquires SLAAC address from Router Advertisement
-    Given a SlaacFactory started on interface "eth0"
+    Given an Ipv6AutoFactory started on interface "eth0"
     And a router is sending RAs with prefix 2001:db8::/64 (A flag set, valid_lft=86400, preferred_lft=14400)
     When the factory receives the RA and generates an EUI-64 address
     And DAD completes successfully
@@ -441,7 +451,7 @@ Feature: SLAAC factory
   Scenario: DAD failure on SLAAC address
     Given a factory that generated address 2001:db8::a8bb:ccff:fedd:eeff/64
     When DAD fails (IFA_F_DADFAILED flag set on the address)
-    Then a FactoryEvent::Error is sent with "SLAAC address DAD failed"
+    Then a FactoryEvent::Error is sent with "ipv6auto: SLAAC address DAD failed"
     And the address is not included in the produced state
     And other prefixes continue working
 
@@ -457,7 +467,7 @@ Feature: SLAAC factory
 
   Scenario: Pending state ensures interface is UP for RA reception
     Given an interface "eth0" that is currently link-down
-    When a SlaacFactory is started on "eth0"
+    When an Ipv6AutoFactory is started on "eth0"
     Then the factory's pending state contains enabled=true
     And after reconciliation applies this state, "eth0" is brought up
     And the kernel generates a link-local address
@@ -474,11 +484,21 @@ Feature: SLAAC factory
     Then addresses from both routers are in ipv6.addresses
     And default routes via both routers are in ipv6.routes
 
-  Scenario: M/O flags are logged but do not auto-start DHCPv6
+  Scenario: M/O flags are reported to daemon via FactoryEvent
     Given a router sending RAs with M=1 and O=1
     When the factory processes the RA
-    Then the M and O flags are logged at info level
-    And no DHCPv6 client is started automatically
+    Then a FactoryEvent::Ipv6AutoFlags { m: true, o: true } event is sent
+    And the factory continues SLAAC processing normally
+
+  Scenario: M/O flag change triggers new event
+    Given a factory that received an RA with M=0, O=0
+    When a new RA arrives from the same router with M=0, O=1
+    Then a FactoryEvent::Ipv6AutoFlags { m: false, o: true } event is sent
+
+  Scenario: M/O flags unchanged does not send duplicate event
+    Given a factory that received an RA with M=0, O=1
+    When a new RA arrives from the same router with M=0, O=1
+    Then no Ipv6AutoFlags event is sent (only LeaseRenewed if lifetimes changed)
 
   Scenario: Prefix removal via valid_lft=0
     Given a factory with an active SLAAC address for prefix 2001:db8::/64
@@ -486,20 +506,20 @@ Feature: SLAAC factory
     Then the SLAAC address is removed immediately
     And a LeaseRenewed event is sent
 
-Feature: Integration tests for SLAAC factory (shell scripts)
+Feature: Integration tests for ipv6auto factory (shell scripts)
   Scenario: Acquire SLAAC address in namespace
     Given a shell script running inside `unshare --user --net`
-    And a veth pair "veth-slaac0"/"veth-slaac1"
-    And "veth-slaac1" has an IPv6 address and is link up
-    And an RA sender is running on "veth-slaac1" advertising prefix 2001:db8::/64 with RDNSS
+    And a veth pair "veth-v6-0"/"veth-v6-1"
+    And "veth-v6-1" has an IPv6 address and is link up
+    And an RA sender is running on "veth-v6-1" advertising prefix 2001:db8::/64 with RDNSS
     And the daemon is started inside the namespace
-    And a YAML policy with factory=slaac for "veth-slaac0" is applied via `netfyr apply`
+    And a YAML policy with factory=ipv6auto for "veth-v6-0" is applied via `netfyr apply`
     When the script waits up to 15 seconds
-    Then `ip -6 addr show veth-slaac0` includes a 2001:db8::/64 address
-    And `netfyr query --selector name=veth-slaac0` shows ipv6.dns_servers from the RA
+    Then `ip -6 addr show veth-v6-0` includes a 2001:db8::/64 address
+    And `netfyr query --selector name=veth-v6-0` shows ipv6.dns_servers from the RA
 
-  Scenario: SLAAC does not tear down unmanaged interfaces
-    Given a namespace with veth pairs for SLAAC and an unmanaged interface
-    And only a SLAAC policy for "veth-slaac0" is applied
+  Scenario: ipv6auto does not tear down unmanaged interfaces
+    Given a namespace with veth pairs for ipv6auto and an unmanaged interface
+    And only an ipv6auto policy for "veth-v6-0" is applied
     Then unmanaged interfaces remain untouched
 ```

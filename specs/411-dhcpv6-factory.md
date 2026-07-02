@@ -1,54 +1,33 @@
-# SPEC-411: DHCPv6 Factory
+# SPEC-411: DHCPv6 Client Protocol
 
 ## What
-Implement a DHCPv6 factory in the `netfyr-daemon` crate supporting both stateful (IA_NA) and stateless (Information-Request) modes. The factory runs a DHCPv6 client on the interface identified by the policy's selector, acquires addresses and/or configuration options (DNS servers, search domains), and produces an `State` containing the acquired configuration within the `ipv6` sub-object. On lease renewal, rebind, or information refresh, the factory notifies the daemon to trigger re-reconciliation.
+Implement a DHCPv6 client protocol module in the `netfyr-daemon` crate supporting both stateful (IA_NA) and stateless (Information-Request) modes. This is not a standalone factory -- it is an internal component used by the `ipv6auto` factory (SPEC-410) when Router Advertisements indicate that DHCPv6 should be used (via M/O flags). The integration between the ipv6auto factory and this DHCPv6 client is defined in SPEC-412.
 
-The DHCPv6 factory only runs inside the daemon -- the CLI cannot run DHCPv6 directly.
+The DHCPv6 client runs on a specified interface, acquires addresses and/or configuration options (DNS servers, search domains), and reports the results to its caller. The caller (the ipv6auto factory) is responsible for merging DHCPv6 results into its produced state and sending `FactoryEvent` notifications to the daemon.
 
 ## Why
-DHCPv6 complements SLAAC for IPv6 network configuration. In many deployments, SLAAC provides addresses while DHCPv6 provides DNS servers and other options (stateless mode). In other deployments, DHCPv6 provides both addresses and options (stateful mode). Supporting both modes allows netfyr to handle all common IPv6 deployment patterns. By modeling DHCPv6 as a factory that produces state, DHCPv6-acquired configuration participates in the same reconciliation and conflict resolution as static, DHCPv4, and SLAAC configuration.
+DHCPv6 complements SLAAC for IPv6 network configuration. In many deployments, SLAAC provides addresses while DHCPv6 provides DNS servers and other options (stateless mode, triggered by the O flag in RAs). In other deployments, DHCPv6 provides both addresses and options (stateful mode, triggered by the M flag). The router decides which mode to use, not the user -- the `ipv6auto` factory reads M/O flags from RAs and starts this client accordingly.
+
+Implementing DHCPv6 as a separate protocol module (rather than embedding it in the ipv6auto factory) keeps each spec focused and testable. The protocol implementation is substantial: message encoding/decoding, DUID management, state machines for both stateful and stateless modes, renewal/rebind timers. Separating it from RA processing makes both specs manageable.
 
 ## User interaction
-Users define a DHCPv6 policy in YAML:
+Users do not interact with the DHCPv6 client directly. They configure an `ipv6auto` policy (SPEC-410), and the factory automatically starts DHCPv6 when the router's RA M/O flags indicate it (SPEC-412):
 
 ```yaml
-# Stateful mode (default) -- acquires addresses and options
 kind: policy
-name: eth0-dhcpv6
-factory: dhcpv6
+name: eth0-ipv6
+factory: ipv6auto
 selector:
   name: eth0
 ```
 
-```yaml
-# Stateless mode -- acquires options only (DNS, search domains)
-kind: policy
-name: eth0-dhcpv6-info
-factory: dhcpv6
-mode: stateless
-selector:
-  name: eth0
-```
-
-The policy is submitted to the daemon via `netfyr apply`:
-
-```bash
-# Submit DHCPv6 policy (daemon must be running)
-netfyr apply /etc/netfyr/policies/eth0-dhcpv6.yaml
-
-# Verify acquired state
-netfyr query --selector name=eth0
-```
-
-If the daemon is not running, `netfyr apply` fails with a clear error:
-```
-Error: policy "eth0-dhcpv6" uses factory "dhcpv6" which requires the netfyr daemon.
-Start the daemon with: systemctl start netfyr
-```
+The DHCPv6 client starts automatically when:
+- **M flag is set in RA**: stateful DHCPv6 (acquires addresses + options)
+- **O flag is set in RA** (M not set): stateless DHCPv6 (acquires options only)
 
 ## Implementation details
 - Crate: `netfyr-daemon`
-- Files: `src/dhcpv6/mod.rs`, `src/dhcpv6/client.rs`, `src/dhcpv6/lease.rs`, `src/dhcpv6/duid.rs`
+- Files: `src/ipv6auto/dhcpv6/mod.rs`, `src/ipv6auto/dhcpv6/client.rs`, `src/ipv6auto/dhcpv6/lease.rs`, `src/ipv6auto/dhcpv6/duid.rs`
 - Dependencies (external crates): `tokio` (async runtime)
 
 ### Key differences from DHCPv4
@@ -141,20 +120,24 @@ The stateless exchange is simpler (RFC 8415 Section 6.1):
 
 3. **Refresh**: send a new Information-Request periodically. The refresh interval is determined by the Information Refresh Time option (opt 32) in the Reply, or defaults to 1800 seconds (30 minutes) per RFC 8415.
 
-### Factory interface
+### Client interface
+
+The DHCPv6 client is not a factory -- it does not produce `State` or send `FactoryEvent` directly. Instead, it reports acquired data to its caller (the ipv6auto factory) via a results channel.
 
 ```rust
-pub enum Dhcpv6Mode {
-    Stateful,
-    Stateless,
-}
-
-pub struct Dhcpv6Factory {
+pub struct Dhcpv6Client {
     interface: String,
-    mode: Dhcpv6Mode,
-    state_tx: mpsc::Sender<FactoryEvent>,
+    stateful: bool,
+    result_tx: mpsc::Sender<Dhcpv6Result>,
     lease: Option<Dhcpv6Lease>,
     duid: DuidLlt,
+}
+
+pub enum Dhcpv6Result {
+    Acquired(Dhcpv6Lease),
+    Renewed(Dhcpv6Lease),
+    Expired,
+    Error(String),
 }
 
 pub struct Dhcpv6Lease {
@@ -176,109 +159,35 @@ pub struct Dhcpv6Address {
     pub valid_lft: u32,
 }
 
-impl Dhcpv6Factory {
+impl Dhcpv6Client {
     /// Start the DHCPv6 client on the given interface.
+    /// The `stateful` parameter determines the mode:
+    /// - true: stateful (IA_NA) — acquires addresses and options
+    /// - false: stateless (Information-Request) — acquires options only
+    /// The mode is determined by the ipv6auto factory based on RA M/O flags.
     /// Returns immediately; address/option acquisition runs asynchronously.
+    /// Results are sent via result_tx.
     pub async fn start(
         interface: &str,
-        policy_name: &str,
-        priority: u32,
-        mode: Dhcpv6Mode,
-        state_tx: mpsc::Sender<FactoryEvent>,
+        stateful: bool,
+        result_tx: mpsc::Sender<Dhcpv6Result>,
     ) -> Result<Self>;
 
     /// Stop the DHCPv6 client and release the lease (stateful mode only).
     pub async fn stop(&mut self) -> Result<()>;
 
-    /// Get the current produced state.
-    pub fn current_state(&self) -> Option<&State>;
-
-    /// Get lease timing info for the show command.
-    pub fn lease_timing(&self) -> Option<LeaseTimingInfo>;
+    /// Get the current lease data.
+    pub fn current_lease(&self) -> Option<&Dhcpv6Lease>;
 }
 ```
 
-### Pending state (before lease)
+### Lease data (not State)
 
-Same pattern as DHCPv4 and SLAAC:
+The DHCPv6 client does not produce `State` objects. It produces `Dhcpv6Lease` data, which the ipv6auto factory (SPEC-412) merges into its own produced state alongside SLAAC data.
 
-```rust
-fn pending_state(interface: &str, policy_name: &str, priority: u32) -> State {
-    let mut fields = IndexMap::new();
-    fields.insert(
-        "enabled".to_string(),
-        FieldValue { value: Value::Bool(true), provenance: Provenance::UserConfigured },
-    );
-    State {
-        entity_type: "ethernet".to_string(),
-        selector: Selector::with_name(interface),
-        fields,
-        metadata: StateMetadata::new(),
-        policy_ref: Some(policy_name.to_string()),
-        priority,
-    }
-}
-```
+**Stateful lease** contains: addresses (from IA_NA), DNS servers, DNS search domains, T1/T2 renewal times.
 
-### Produced state (after lease)
-
-**Stateful mode:**
-
-```rust
-fn lease_to_state(lease: &Dhcpv6Lease, interface: &str, policy_name: &str, priority: u32) -> State {
-    let mut fields = IndexMap::new();
-    fields.insert(
-        "enabled".to_string(),
-        FieldValue { value: Value::Bool(true), provenance: Provenance::UserConfigured },
-    );
-
-    let mut ipv6_map = IndexMap::new();
-
-    // Addresses from IA_NA
-    let addresses: Vec<Value> = lease.addresses.iter().map(|a| {
-        let mut addr_map = IndexMap::new();
-        addr_map.insert("address".into(), Value::String(format!("{}/{}", a.address, a.prefix_len)));
-        addr_map.insert("valid_lft".into(), Value::U64(a.valid_lft as u64));
-        addr_map.insert("preferred_lft".into(), Value::U64(a.preferred_lft as u64));
-        Value::Map(addr_map)
-    }).collect();
-    if !addresses.is_empty() {
-        ipv6_map.insert("addresses".into(), Value::List(addresses));
-    }
-
-    // DNS servers (option 23)
-    if !lease.dns_servers.is_empty() {
-        ipv6_map.insert(
-            "dns_servers".into(),
-            Value::List(lease.dns_servers.iter().map(|s| Value::String(s.to_string())).collect()),
-        );
-    }
-
-    // DNS search domains (option 24)
-    if !lease.dns_search.is_empty() {
-        ipv6_map.insert(
-            "dns_search".into(),
-            Value::List(lease.dns_search.iter().map(|s| Value::String(s.clone())).collect()),
-        );
-    }
-
-    fields.insert(
-        "ipv6".to_string(),
-        FieldValue { value: Value::Map(ipv6_map), provenance: Provenance::UserConfigured },
-    );
-
-    State {
-        entity_type: "ethernet".to_string(),
-        selector: Selector::with_name(interface),
-        fields,
-        metadata: StateMetadata::new(),
-        policy_ref: Some(policy_name.to_string()),
-        priority,
-    }
-}
-```
-
-**Stateless mode:** same structure but with no `addresses` in the `ipv6` sub-object.
+**Stateless lease** contains: DNS servers, DNS search domains, information refresh time. No addresses.
 
 ### DHCPv6 message encoding
 
@@ -323,46 +232,60 @@ Key option codes:
 
 DHCPv6 message encoding/decoding is implemented directly (no external crate) since the format is straightforward TLV.
 
-### Interaction with daemon
+### Interaction with ipv6auto factory
 
-The daemon manages the DHCPv6 factory lifecycle identically to DHCPv4 and SLAAC:
-1. When a DHCPv6 policy is submitted, the daemon starts a `Dhcpv6Factory` for that policy.
-2. The factory sends `FactoryEvent` messages on a channel the daemon monitors.
-3. On `LeaseAcquired` or `LeaseRenewed`, the daemon updates the policy's produced state and triggers re-reconciliation.
-4. On `LeaseExpired`, the daemon removes the policy's produced state and triggers re-reconciliation.
-5. When a policy is removed, the daemon calls `factory.stop()` which sends a Release (stateful mode) or just closes the socket (stateless mode).
+The DHCPv6 client does not interact with the daemon directly. It is managed by the `Ipv6AutoFactory` (SPEC-410, SPEC-412):
+1. The ipv6auto factory starts a `Dhcpv6Client` when RA M/O flags indicate DHCPv6 is needed.
+2. The client sends `Dhcpv6Result` messages on a channel the ipv6auto factory monitors.
+3. On `Acquired` or `Renewed`, the ipv6auto factory merges the DHCPv6 data into its produced state and sends a `FactoryEvent::LeaseRenewed` to the daemon.
+4. On `Expired`, the ipv6auto factory removes DHCPv6 data from its produced state.
+5. When the ipv6auto factory stops (or M/O flags change), it calls `client.stop()` which sends a Release (stateful mode) or just closes the socket (stateless mode).
 
 ### Error handling
 
-- Interface not found: `FactoryEvent::Error` with "interface not found" message.
-- No link-local address available (timeout): `FactoryEvent::Error` with "no link-local address" message. Factory retries.
-- Link-local DAD failure: `FactoryEvent::Error`. Factory retries after delay.
-- No DHCPv6 server responds (timeout): `FactoryEvent::Error` with "DHCPv6 solicit timeout" message. Factory retries with exponential backoff (initial 1s, max 120s, per RFC 8415 Section 15).
-- Lease acquisition failure (server NAK): `FactoryEvent::Error`. Factory restarts from Solicit.
+Errors are reported as `Dhcpv6Result::Error(message)` to the ipv6auto factory, which may forward them as `FactoryEvent::Error`:
+
+- Interface not found: `Error("dhcpv6: interface not found")`.
+- No link-local address available (timeout): `Error("dhcpv6: no link-local address")`. Client retries.
+- Link-local DAD failure: `Error(...)`. Client retries after delay.
+- No DHCPv6 server responds (timeout): `Error("dhcpv6: solicit timeout")`. Client retries with exponential backoff (initial 1s, max 120s, per RFC 8415 Section 15).
+- Lease acquisition failure (server NAK): `Error(...)`. Client restarts from Solicit.
 - Renewal failure: fall back to Rebind. If Rebind fails, lease expires.
 - Stateless Information-Request failure: retry with backoff.
 
 ## Depends on
 - SPEC-002 (State, FieldValue types with IPv6 support)
 - SPEC-006 (Entity schema with ipv6 sub-object)
-- SPEC-007 (Policy types -- DHCPv6 factory type, mode field)
 - SPEC-010 (daemon test harness)
 - SPEC-101 (Backend trait)
 - SPEC-102 (rtnetlink query for link-local address detection and DAD monitoring)
 - SPEC-103 (rtnetlink apply)
 
 ## Integration test infrastructure
-Integration tests are shell scripts in `tests/`. Each script uses `unshare --user --net` to create an unprivileged network namespace, sets up a veth pair, runs a DHCPv6 server on one end (`dnsmasq` supports DHCPv6), submits a DHCPv6 policy via `netfyr apply`, and verifies the acquired configuration with `ip` and `netfyr query` commands. No root required.
+Integration tests for the DHCPv6 client are shell scripts in `tests/`. Since the DHCPv6 client is not user-facing, tests exercise it through the `ipv6auto` factory. Each script uses `unshare --user --net` to create an unprivileged network namespace, sets up a veth pair, runs dnsmasq as both an RA sender (with M or O flags) and a DHCPv6 server, submits an `ipv6auto` policy via `netfyr apply`, and verifies the acquired configuration with `ip` and `netfyr query` commands. No root required.
 
 ### DHCPv6 test topology
 
-DHCPv6 tests use a veth pair inside a single user namespace: `veth-dhcp6-0` (client side) ↔ `veth-dhcp6-1` (server side). dnsmasq runs as a DHCPv6 server on `veth-dhcp6-1` and the netfyr DHCPv6 client runs on `veth-dhcp6-0`.
+Tests use a veth pair inside a single user namespace: `veth-v6-0` (client side) ↔ `veth-v6-1` (router/server side). dnsmasq runs on `veth-v6-1` as both RA sender and DHCPv6 server. The netfyr ipv6auto factory runs on `veth-v6-0` and starts the DHCPv6 client when it sees M/O flags in the RA.
 
-dnsmasq DHCPv6 configuration example:
+dnsmasq DHCPv6 configuration example (stateful -- M flag set):
 ```
-dnsmasq --interface=veth-dhcp6-1 \
-  --dhcp-range=::100,::200,constructor:veth-dhcp6-1,64,86400 \
+dnsmasq --interface=veth-v6-1 \
+  --dhcp-range=::100,::200,constructor:veth-v6-1,64,86400 \
   --enable-ra \
+  --ra-param=veth-v6-1,managed \
+  --dhcp-option=option6:dns-server,[2001:db8::53] \
+  --dhcp-option=option6:domain-search,example.com \
+  --bind-dynamic \
+  --no-daemon
+```
+
+dnsmasq DHCPv6 configuration example (stateless -- O flag set):
+```
+dnsmasq --interface=veth-v6-1 \
+  --enable-ra \
+  --ra-param=veth-v6-1,other \
+  --dhcp-range=::,ra-stateless \
   --dhcp-option=option6:dns-server,[2001:db8::53] \
   --dhcp-option=option6:domain-search,example.com \
   --bind-dynamic \
@@ -374,7 +297,7 @@ Unlike DHCPv4, no packet socket is needed -- a standard UDP socket works because
 Shell test script rules (from SPEC-001):
 - **Naming**: `411-description.sh` — the Makefile discovers tests via `tests/[0-9]*.sh`.
 - **No skip**: if a prerequisite is missing (binary, `unshare`, `dnsmasq`), the script must `echo "FAIL: ..." >&2; exit 1`. Never `exit 0` on failure.
-- **Binary path**: locate binaries via `SCRIPT_DIR/../target/debug/netfyr` and `SCRIPT_DIR/../target/debug/netfyr-daemon` (overridable with `NETFYR_BIN` and `NETFYR_DAEMON_BIN` env vars).
+- **Binary path**: locate binaries via `require_binaries` from SPEC-010 helpers.
 - **Helpers**: source `tests/helpers.sh`.
 
 ## Verification
@@ -382,86 +305,78 @@ In addition to `cargo test` and `cargo clippy`, run `make integration-test SPEC=
 
 ## Acceptance criteria
 ```gherkin
-Feature: DHCPv6 factory -- stateful mode
-  Scenario: Factory acquires DHCPv6 stateful lease
-    Given a Dhcpv6Factory started in stateful mode on interface "eth0"
+Feature: DHCPv6 client -- stateful mode
+  Scenario: Client acquires DHCPv6 stateful lease
+    Given a Dhcpv6Client started in stateful mode on interface "eth0"
     And a DHCPv6 server is running on the network
-    When the factory completes the Solicit/Advertise/Request/Reply exchange
-    Then a LeaseAcquired event is sent
-    And the produced State contains ipv6.addresses with the leased address and lifetimes
-    And the produced State contains ipv6.dns_servers
-    And the produced State contains ipv6.dns_search
+    When the client completes the Solicit/Advertise/Request/Reply exchange
+    Then a Dhcpv6Result::Acquired is sent with lease data
+    And the lease contains addresses with lifetimes
+    And the lease contains dns_servers
+    And the lease contains dns_search
 
-  Scenario: Stateful lease produces correct ipv6 sub-object
+  Scenario: Stateful lease contains correct data
     Given a DHCPv6 lease with address 2001:db8::100/128, preferred_lft=14400, valid_lft=86400, DNS 2001:db8::53, search "example.com"
-    When lease_to_state is called
-    Then the State has enabled=true at the top level
-    And ipv6.addresses=[{"address": "2001:db8::100/128", "valid_lft": 86400, "preferred_lft": 14400}]
-    And ipv6.dns_servers=["2001:db8::53"]
-    And ipv6.dns_search=["example.com"]
+    When the lease is inspected
+    Then addresses=[{address: 2001:db8::100, prefix_len: 128, valid_lft: 86400, preferred_lft: 14400}]
+    And dns_servers=[2001:db8::53]
+    And dns_search=["example.com"]
 
-  Scenario: Factory sends LeaseRenewed on renewal
-    Given a factory with an active stateful lease
+  Scenario: Client sends Renewed on renewal
+    Given a client with an active stateful lease
     When the T1 renewal timer fires and renewal succeeds
-    Then a LeaseRenewed event is sent with the updated state
+    Then a Dhcpv6Result::Renewed is sent with the updated lease
 
-  Scenario: Factory sends LeaseExpired when lease expires
-    Given a factory with an active stateful lease
+  Scenario: Client sends Expired when lease expires
+    Given a client with an active stateful lease
     When the lease expires without successful renewal or rebind
-    Then a LeaseExpired event is sent
+    Then a Dhcpv6Result::Expired is sent
 
-  Scenario: Factory releases lease on stop
-    Given a factory in stateful mode with an active lease
+  Scenario: Client releases lease on stop
+    Given a client in stateful mode with an active lease
     When stop() is called
     Then a DHCPv6 Release message is sent to the server
-    And the factory stops cleanly
+    And the client stops cleanly
 
-  Scenario: Factory retries on solicit timeout
-    Given a factory started in stateful mode with no DHCPv6 server
+  Scenario: Client retries on solicit timeout
+    Given a client started in stateful mode with no DHCPv6 server
     When the solicit timeout elapses
-    Then the factory retries with exponential backoff
-    And a FactoryEvent::Error is sent
+    Then the client retries with exponential backoff
+    And a Dhcpv6Result::Error is sent
 
-Feature: DHCPv6 factory -- stateless mode
-  Scenario: Factory acquires DHCPv6 stateless options
-    Given a Dhcpv6Factory started in stateless mode on interface "eth0"
+Feature: DHCPv6 client -- stateless mode
+  Scenario: Client acquires DHCPv6 stateless options
+    Given a Dhcpv6Client started in stateless mode on interface "eth0"
     And a DHCPv6 server is running on the network
-    When the factory sends an Information-Request and receives a Reply
-    Then a LeaseAcquired event is sent
-    And the produced State contains ipv6.dns_servers
-    And the produced State contains ipv6.dns_search
-    And the produced State does NOT contain ipv6.addresses
+    When the client sends an Information-Request and receives a Reply
+    Then a Dhcpv6Result::Acquired is sent
+    And the lease contains dns_servers
+    And the lease contains dns_search
+    And the lease does NOT contain addresses
 
   Scenario: Stateless mode refreshes periodically
-    Given a factory in stateless mode with acquired options
+    Given a client in stateless mode with acquired options
     When the information refresh time elapses
-    Then the factory sends a new Information-Request
-    And the produced state is updated with the refreshed options
+    Then the client sends a new Information-Request
+    And a Dhcpv6Result::Renewed is sent with the refreshed options
 
-  Scenario: Stateless factory stops cleanly without Release
-    Given a factory in stateless mode
+  Scenario: Stateless client stops cleanly without Release
+    Given a client in stateless mode
     When stop() is called
     Then no Release message is sent (stateless has no lease to release)
-    And the factory stops cleanly
+    And the client stops cleanly
 
-Feature: DHCPv6 factory -- common behavior
-  Scenario: Factory waits for link-local DAD before starting
-    Given an interface "eth0" that is link-down with no link-local address
-    When a Dhcpv6Factory is started
-    Then the factory produces a pending state with enabled=true
-    And waits for the kernel to generate a link-local address
-    And waits for DAD to complete on the link-local address
+Feature: DHCPv6 client -- common behavior
+  Scenario: Client waits for link-local DAD before starting
+    Given an interface "eth0" that has a link-local address with IFA_F_TENTATIVE set
+    When a Dhcpv6Client is started
+    Then the client waits for DAD to complete on the link-local address
     Then the DHCPv6 exchange begins
 
   Scenario: No link-local address timeout
-    Given an interface "eth0" with addr_gen_mode=1 (link-local generation disabled)
-    When a Dhcpv6Factory is started and waits for a link-local address
-    Then after the timeout, a FactoryEvent::Error is sent with "no link-local address"
-
-  Scenario: current_state returns pending state before lease
-    Given a newly started factory on interface "eth0"
-    When current_state() is called before any lease is acquired
-    Then it returns Some(State) with enabled=true and no ipv6 sub-object
+    Given an interface "eth0" with no link-local address
+    When a Dhcpv6Client is started and waits for a link-local address
+    Then after the timeout, a Dhcpv6Result::Error is sent with "dhcpv6: no link-local address"
 
   Scenario: DUID is persisted across daemon restarts
     Given a daemon that has generated a DUID
@@ -471,30 +386,30 @@ Feature: DHCPv6 factory -- common behavior
 
   Scenario: Multiple addresses in IA_NA
     Given a DHCPv6 server that assigns two addresses in a single IA_NA
-    When the factory processes the Reply
-    Then ipv6.addresses contains both addresses with their respective lifetimes
+    When the client processes the Reply
+    Then the lease contains both addresses with their respective lifetimes
 
-Feature: Integration tests for DHCPv6 factory (shell scripts)
-  Scenario: Acquire DHCPv6 stateful lease in namespace
+Feature: Integration tests for DHCPv6 client (via ipv6auto factory)
+  Scenario: DHCPv6 stateful via ipv6auto in namespace
     Given a shell script running inside `unshare --user --net`
-    And a veth pair "veth-dhcp6-0"/"veth-dhcp6-1"
-    And "veth-dhcp6-1" has an IPv6 address and is link up
-    And dnsmasq is running as a DHCPv6 server on "veth-dhcp6-1"
+    And a veth pair "veth-v6-0"/"veth-v6-1"
+    And "veth-v6-1" has an IPv6 address and is link up
+    And dnsmasq is running on "veth-v6-1" as RA sender (M flag set) and DHCPv6 server
     And the daemon is started inside the namespace
-    And a YAML policy with factory=dhcpv6 for "veth-dhcp6-0" is applied
+    And a YAML policy with factory=ipv6auto for "veth-v6-0" is applied
     When the script waits up to 15 seconds
-    Then `ip -6 addr show veth-dhcp6-0` includes a DHCPv6-assigned address
-    And `netfyr query --selector name=veth-dhcp6-0` shows ipv6.dns_servers
+    Then `ip -6 addr show veth-v6-0` includes a DHCPv6-assigned address
+    And `netfyr query --selector name=veth-v6-0` shows ipv6.dns_servers
 
-  Scenario: Acquire DHCPv6 stateless options in namespace
-    Given a namespace with a DHCPv6 server providing DNS options
-    And a YAML policy with factory=dhcpv6, mode=stateless for "veth-dhcp6-0"
+  Scenario: DHCPv6 stateless via ipv6auto in namespace
+    Given a namespace with dnsmasq providing RAs (O flag set) and DHCPv6 stateless options
+    And a YAML policy with factory=ipv6auto for "veth-v6-0" is applied
     When the script waits up to 15 seconds
-    Then `netfyr query --selector name=veth-dhcp6-0` shows ipv6.dns_servers
-    And no DHCPv6-assigned address is present (only link-local and possibly SLAAC)
+    Then `netfyr query --selector name=veth-v6-0` shows ipv6.dns_servers
+    And no DHCPv6-assigned address is present (only link-local and SLAAC addresses)
 
-  Scenario: DHCPv6 does not tear down unmanaged interfaces
-    Given a namespace with veth pairs for DHCPv6 and an unmanaged interface
-    And only a DHCPv6 policy for "veth-dhcp6-0" is applied
+  Scenario: ipv6auto does not tear down unmanaged interfaces
+    Given a namespace with veth pairs for ipv6auto and an unmanaged interface
+    And only an ipv6auto policy for "veth-v6-0" is applied
     Then unmanaged interfaces remain untouched
 ```

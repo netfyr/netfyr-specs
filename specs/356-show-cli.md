@@ -20,7 +20,7 @@ Interfaces
   enp7s0
     State:     up, carrier
     Addresses: 192.168.1.10/24, 2001:db8::10/64
-    Policies:  server-network (dhcpv4), server-v6 (slaac)
+    Policies:  server-network (dhcpv4), server-v6 (ipv6auto)
     DHCP:      running
     Lease:     3600s total, 54m 12s remaining
     Config:    applied
@@ -37,8 +37,8 @@ Interfaces
 The text output includes per-interface lines for:
 - **State**: derived from `enabled` and `carrier` — `up, carrier`, `up, no-carrier`, `down, carrier`, or `down`. Only shown when `enabled` is present.
 - **Addresses**: comma-separated list of IPv4 and IPv6 addresses (combined from both families). Omitted when empty.
-- **Policies**: comma-separated `name (type)` entries, where type is `static`, `dhcpv4`, `dhcpv6`, or `slaac`. Omitted for unmanaged interfaces.
-- **DHCP**: factory state (`running`, `waiting`). Shown for `dhcpv4` and `dhcpv6` factories. Omitted when no DHCP factory.
+- **Policies**: comma-separated `name (type)` entries, where type is `static`, `dhcpv4`, or `ipv6auto`. Omitted for unmanaged interfaces.
+- **DHCP**: factory state (`running`, `waiting`). Shown for `dhcpv4` and `ipv6auto` factories (when DHCPv6 is active). Omitted when no DHCP factory.
 - **Lease**: total seconds and remaining time. Only shown when DHCP is `running`.
 - **Config**: `applied` (green) or `drifted` (red). When drifted, per-field details follow. Only shown when `config_state` is present.
 
@@ -98,7 +98,7 @@ $ netfyr show -o json
       "addresses": ["192.168.1.10/24", "2001:db8::10/64"],
       "policies": [
         {"name": "server-network", "type": "dhcpv4"},
-        {"name": "server-v6", "type": "slaac"}
+        {"name": "server-v6", "type": "ipv6auto"}
       ],
       "dhcp": {
         "state": "running",
@@ -129,12 +129,12 @@ Per-interface JSON fields:
 - `enabled` (optional bool): whether the interface is administratively up
 - `carrier` (optional bool): whether link carrier is present
 - `addresses` (optional array of strings): IPv4 and IPv6 addresses combined from both families; omitted when empty
-- `policies` (optional array): active policies with `name` and `type` (`"static"`, `"dhcpv4"`, `"dhcpv6"`, or `"slaac"`); omitted for unmanaged interfaces
-- `dhcp` (optional object): DHCP factory state (for `dhcpv4` or `dhcpv6` factories); omitted when no DHCP factory
+- `policies` (optional array): active policies with `name` and `type` (`"static"`, `"dhcpv4"`, or `"ipv6auto"`); omitted for unmanaged interfaces
+- `dhcp` (optional object): DHCP factory state (for `dhcpv4` or `ipv6auto` factories when DHCPv6 is active); omitted when no DHCP factory
 - `config_state` (optional string): `"applied"` or `"drifted"`; omitted for unmanaged interfaces
 - `config_drift` (optional array): drift details; each entry has `field_name` and `description`
 
-Interfaces with no policies omit `policies`, `dhcp`, `config_state`, and `config_drift` from the JSON output (absent, not null). DHCPv4 and DHCPv6 factories in `"waiting"` state include a `dhcp` object with `"state": "waiting"` but omit `lease_address`, `lease_time_secs`, and `lease_remaining_secs`. SLAAC factories do not produce a `dhcp` object.
+Interfaces with no policies omit `policies`, `dhcp`, `config_state`, and `config_drift` from the JSON output (absent, not null). DHCPv4 factories in `"waiting"` state include a `dhcp` object with `"state": "waiting"` but omit `lease_address`, `lease_time_secs`, and `lease_remaining_secs`. The `ipv6auto` factory includes a `dhcp` object only when DHCPv6 is active (triggered by RA M/O flags); when only SLAAC is running, no `dhcp` object is produced.
 
 ### JSON output when daemon is not running
 
@@ -197,10 +197,10 @@ The `Lease:` line in text output shows the total lease time in seconds (matching
 
 ### Policies line format
 
-The `Policies:` line lists all policies active on the interface, each formatted as `name (type)`, comma-separated. Valid types are `static`, `dhcpv4`, `dhcpv6`, and `slaac`:
+The `Policies:` line lists all policies active on the interface, each formatted as `name (type)`, comma-separated. Valid types are `static`, `dhcpv4`, and `ipv6auto`:
 
 ```
-    Policies:  server-mtu (static), server-dhcp (dhcpv4), server-v6 (slaac)
+    Policies:  server-mtu (static), server-dhcp (dhcpv4), server-v6 (ipv6auto)
 ```
 
 ### Varlink API usage
@@ -211,7 +211,7 @@ When the daemon is not running, the CLI falls back to querying the backend direc
 
 ### Factory lease timing data
 
-The `Dhcpv4Factory` (SPEC-401) and `Dhcpv6Factory` store lease timing alongside the produced state:
+The `Dhcpv4Factory` (SPEC-401) and the DHCPv6 client within `Ipv6AutoFactory` store lease timing alongside the produced state:
 
 ```rust
 struct LeaseTimingInfo {
@@ -225,7 +225,7 @@ The background DHCP client task updates this whenever a lease is acquired or ren
 ### Data flow
 
 1. CLI attempts to connect to the daemon via Varlink.
-2. If daemon is running: call `get_show_info()`. The daemon enumerates all system interfaces via `backend.query_all()`, cross-references with the policy store and factory manager (including DHCPv4, DHCPv6, and SLAAC factories), and returns `ShowInfo`.
+2. If daemon is running: call `get_show_info()`. The daemon enumerates all system interfaces via `backend.query_all()`, cross-references with the policy store and factory manager (including DHCPv4 and ipv6auto factories), and returns `ShowInfo`.
 3. If daemon is not running (connection refused or socket not found): CLI queries the backend directly for interface names and constructs `ShowInfo` with `daemon.status = "not_running"` and bare interface entries (no policies or DHCP data).
 4. CLI formats the `ShowInfo` for display (text or JSON).
 
@@ -391,7 +391,7 @@ Verifies that `netfyr show` displays multiple policies for the same interface:
 12. Run `netfyr show -o json` and capture the output.
 13. Find the `veth-multi0` entry in the `interfaces` array.
 14. Verify `policies` is an array with exactly 2 elements.
-15. Verify one element has `"type": "static"` and the other has `"type": "dhcpv4"` (valid types are `"static"`, `"dhcpv4"`, `"dhcpv6"`, `"slaac"`).
+15. Verify one element has `"type": "static"` and the other has `"type": "dhcpv4"` (valid types are `"static"`, `"dhcpv4"`, `"ipv6auto"`).
 
 #### 43. Show JSON when daemon is not running (`356-show-json-no-daemon.sh`)
 Verifies that `netfyr show -o json` produces valid JSON when the daemon is not running:
@@ -429,18 +429,19 @@ Feature: Show CLI
     And the DHCP line shows "running"
     And the Lease line shows "120s total" and a remaining time
 
-  Scenario: Show displays DHCPv6 factory with lease timing
-    Given the daemon is running with a DHCPv6 policy for "veth-v6"
-    And the factory has acquired a lease
+  Scenario: Show displays ipv6auto factory with DHCPv6 lease timing
+    Given the daemon is running with an ipv6auto policy for "veth-v6"
+    And the router advertises M flag and DHCPv6 has acquired a lease
     When `netfyr show` is run
-    Then the interface entry for "veth-v6" shows "Policies:" with "(dhcpv6)"
+    Then the interface entry for "veth-v6" shows "Policies:" with "(ipv6auto)"
     And the DHCP line shows "running"
     And the Lease line shows the total and remaining time
 
-  Scenario: Show displays SLAAC factory without DHCP details
-    Given the daemon is running with a SLAAC policy for "veth-slaac"
+  Scenario: Show displays ipv6auto factory without DHCPv6 (SLAAC only)
+    Given the daemon is running with an ipv6auto policy for "veth-v6"
+    And the router does not set M or O flags (SLAAC only)
     When `netfyr show` is run
-    Then the interface entry for "veth-slaac" shows "Policies:" with "(slaac)"
+    Then the interface entry for "veth-v6" shows "Policies:" with "(ipv6auto)"
     And no DHCP or Lease lines appear for that interface
 
   Scenario: Show displays factory in waiting state
@@ -498,7 +499,7 @@ Feature: Show CLI
     And "interfaces" is an array of objects with only "name" fields
 
   Scenario: Show with multiple policies on one interface
-    Given the daemon is running with static, DHCPv4, and SLAAC policies for "veth-dhcp0"
+    Given the daemon is running with static, DHCPv4, and ipv6auto policies for "veth-dhcp0"
     When `netfyr show` is run
     Then the Policies line for "veth-dhcp0" lists all policies comma-separated
 
@@ -572,13 +573,13 @@ Feature: End-to-end show when daemon is not running
     And no Policies, DHCP, or Lease lines appear
 
 Feature: End-to-end show with mixed policies
-  Scenario: Show displays static, DHCPv4, DHCPv6, and SLAAC managed interfaces
-    Given a namespace with static, DHCPv4, and SLAAC policies applied
+  Scenario: Show displays static, DHCPv4, and ipv6auto managed interfaces
+    Given a namespace with static, DHCPv4, and ipv6auto policies applied
     And the DHCPv4 factory has acquired a lease
     When `netfyr show` is run
     Then the static interface shows Policies with "(static)"
     And the DHCPv4 interface shows Policies with "(dhcpv4)" and DHCP "running"
-    And the SLAAC interface shows Policies with "(slaac)" and no DHCP line
+    And the ipv6auto interface shows Policies with "(ipv6auto)"
     And unmanaged interfaces appear as bare names
     And `netfyr show -o json` has daemon.status="running" and all interfaces listed
 
@@ -593,7 +594,7 @@ Feature: End-to-end show lists all interfaces
 
 Feature: End-to-end show with multiple policies per interface
   Scenario: Show displays multiple policies on the same interface
-    Given a namespace with an interface targeted by static, DHCPv4, and SLAAC policies
+    Given a namespace with an interface targeted by static, DHCPv4, and ipv6auto policies
     And the DHCPv4 factory has acquired a lease
     When `netfyr show` is run
     Then the Policies line lists all policies comma-separated

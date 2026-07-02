@@ -88,12 +88,7 @@ POLICY FORMAT
                provenance tracking.
 
            factory (string, required)
-               Factory type. One of: "static", "dhcpv4", "dhcpv6",
-               "slaac".
-
-           mode (string, optional)
-               Factory-specific mode. For dhcpv6: "stateful" (default)
-               or "stateless". Ignored for other factory types.
+               Factory type. One of: "static", "dhcpv4", "ipv6auto".
 
            priority (integer, optional, default: 100)
                Numeric priority for field-level conflict resolution.
@@ -151,27 +146,18 @@ POLICY FORMAT
            selector:
              name: eth0
 
-       Example (dhcpv6, stateful):
+       Example (ipv6auto):
            kind: policy
-           name: eth0-dhcpv6
-           factory: dhcpv6
+           name: eth0-ipv6
+           factory: ipv6auto
            selector:
              name: eth0
 
-       Example (dhcpv6, stateless):
-           kind: policy
-           name: eth0-dhcpv6-info
-           factory: dhcpv6
-           mode: stateless
-           selector:
-             name: eth0
-
-       Example (slaac):
-           kind: policy
-           name: eth0-slaac
-           factory: slaac
-           selector:
-             name: eth0
+       The ipv6auto factory enables full IPv6 autoconfiguration:
+       it always runs SLAAC (processing Router Advertisements for
+       prefixes, DNS, and routes), and conditionally starts DHCPv6
+       based on the M/O flags in RAs. The router decides whether
+       DHCPv6 is needed, not the user.
 
 MULTI-DOCUMENT FILES
        A single YAML file may contain multiple documents separated by
@@ -334,7 +320,7 @@ Feature: YAML reference man page
   Scenario: Policy format is documented
     Given the man page is rendered
     Then the POLICY FORMAT section describes kind, name, factory, mode, priority, selector, state, and states
-    And it includes examples for static, dhcpv4, dhcpv6, and slaac factories
+    And it includes examples for static, dhcpv4, and ipv6auto factories
 
   Scenario: Multi-document files are documented
     Given the man page is rendered
@@ -351,8 +337,8 @@ Feature: YAML reference man page
 
   Scenario: Factory types are documented
     Given the man page is rendered
-    Then the POLICY FORMAT section documents "static", "dhcpv4", "dhcpv6", and "slaac" factory types
-    And documents the "mode" field for dhcpv6 (stateful/stateless)
+    Then the POLICY FORMAT section documents "static", "dhcpv4", and "ipv6auto" factory types
+    And documents that ipv6auto handles SLAAC and conditional DHCPv6 via RA M/O flags
 
   Scenario: Value type mapping is documented
     Given the man page is rendered

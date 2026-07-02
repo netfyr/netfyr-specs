@@ -16,8 +16,9 @@ Define the policy data model and implement the static factory in the `netfyr-pol
 2. **`FactoryType`** enum -- Enumerates all factory types:
    - `Static` -- produces state from inline YAML definition
    - `Dhcpv4` -- produces state from DHCPv4 lease acquisition (runs inside the daemon)
+   - `Ipv6Auto` -- produces state from IPv6 autoconfiguration: SLAAC + conditional DHCPv6 (runs inside the daemon)
 
-   Serializes to/from lowercase strings in YAML (e.g., `"static"`, `"dhcpv4"`).
+   Serializes to/from lowercase strings in YAML (e.g., `"static"`, `"dhcpv4"`, `"ipv6auto"`).
 
 3. **`StateFactory` trait** -- The trait all factories implement:
    ```rust

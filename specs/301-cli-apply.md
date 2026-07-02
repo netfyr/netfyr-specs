@@ -52,7 +52,7 @@ Applied 3 changes (2 entities modified, 1 entity added).
 No changes needed. System is already in desired state.
 
 # DHCP policy without daemon:
-Error: policy "eth0-dhcp" uses factory "dhcpv4"/"dhcpv6" which requires the netfyr daemon.
+Error: policy "eth0-dhcp" uses factory "dhcpv4"/"ipv6auto" which requires the netfyr daemon.
 Start the daemon with: systemctl start netfyr
 
 # Daemon mode:
